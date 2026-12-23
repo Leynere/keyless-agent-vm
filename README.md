@@ -9,12 +9,12 @@ VMs where AI coding agents have full control (root, Docker, any tool they instal
 ## What it aims at
 
 - **A sandbox VM not tied to a project**: long-lived, rebuilt in one command, several side by side. Built for Windows (Home included); macOS and Linux are meant to work but untested.
-- **On an existing VM runtime**: Docker Sandboxes, or Multipass if Docker Sandboxes fails the first trial ([F1](docs/plan.md#f1-decision-runtime-docker-sandboxes-trial-multipass-fallback)).
+- **On an existing VM runtime**: Docker Sandboxes, chosen after a trial ([ADR 0001](docs/adr/0001-runtime.md)); Multipass stays the fallback.
 - **Agents ready at start**: Claude Code running under remote control, driven from claude.ai or the phone.
 - **Identities of its own, none inside the VM**: a GitHub bot account working from its own fork, with a token per sandbox, and read-only Cloudflare, OVH and Kubernetes access; each credential is created for the sandbox, revoked when it is destroyed, and held and added by the proxy.
 - **A restricted network by default**: reads (GET and HEAD) anywhere, other methods only to the hosts of the sandbox's identities, the agents' providers and hosts listed per sandbox, every write checked against a list of values that must never leave, except what goes to the agents' providers.
 
-It will need a paid Claude plan, since remote control requires one, and with Docker Sandboxes a free Docker account; the host requirements are in the plan's [Size and host](docs/plan.md#size-and-host).
+It will need a paid Claude plan, since remote control requires one, and a free Docker account; the host requirements are in the plan's [Size and host](docs/plan.md#size-and-host).
 
 Why not an existing tool: none found combines a VM on any OS, agents already under remote control, and identities created and revoked with the sandbox; the survey is in the plan's [What already exists](docs/plan.md#what-already-exists).
 
