@@ -1,0 +1,223 @@
+package values
+
+import (
+	"bytes"
+	"compress/gzip"
+	"compress/zlib"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"strings"
+	"testing"
+	"unicode/utf16"
+)
+
+const text = "# made up\r\nzone-of-tests\r\n\n  Server-One.example\tcloudflare,server-one.example \nk8s-7f3a\n\u00c9t\u00e9-Vps\tovh\n"
+
+func list(t testing.TB) *List {
+	t.Helper()
+	l, err := Parse(strings.NewReader("\ufeff" + text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func TestParse(t *testing.T) {
+	if l := list(t); len(l.entries) != 4 || l.entries[1].line != 4 || l.length != len("k8s-7f3a") {
+		t.Errorf("read as %v", l)
+	}
+	for _, bad := range []string{
+		"", "# only a comment\n", "abc", "a value", "value # comment", "value\t", "value\tOne", "value\ta b", "value\ta,,b", "value\ta\tb", "\tservice",
+		"good-one\nabc", "v\x00alue", "val\xffue", "\xff\xfev\x00a\x00", "value\u00a0",
+	} {
+		_, err := Parse(strings.NewReader(bad))
+		if err == nil {
+			t.Errorf("%q is accepted", bad)
+		} else if strings.Contains(err.Error(), "value ") && strings.Contains(err.Error(), "good-one") {
+			t.Errorf("%q: the message holds a value: %v", bad, err)
+		}
+	}
+}
+
+func escaped(s string) string {
+	var b strings.Builder
+	for _, u := range utf16.Encode([]rune(s)) {
+		fmt.Fprintf(&b, "\\u%04X", u)
+	}
+	return b.String()
+}
+
+func percent(s string) string {
+	var b strings.Builder
+	for _, c := range []byte(s) {
+		fmt.Fprintf(&b, "%%%02x", c)
+	}
+	return b.String()
+}
+
+func wrap(s string) string { return strings.Join(strings.SplitAfter(s, "Z"), "\r\n") }
+
+func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+
+func b64url(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+
+func wide(s string) string { return strings.Join(strings.Split(s, ""), "\x00") + "\x00" }
+
+func same(s string) string { return s }
+
+var ways = map[string]func(string) string{
+	"plain": same, "upper": strings.ToUpper, "url": url.QueryEscape, "percent": percent, "json": escaped, "base64": b64, "base64 url": b64url, "utf-16": wide,
+	"wrapped": func(s string) string { return wrap(b64("some text before it, " + s + ", and after")) },
+}
+
+func TestCheck(t *testing.T) {
+	l := list(t)
+	for value, line := range map[string]int{"zone-of-tests": 2, "server-one.example": 4, "K8S-7F3A": 5, "\u00e9T\u00c9-vps": 6} {
+		for one, first := range ways {
+			for two, second := range ways {
+				if two == "upper" && one != "plain" {
+					continue // what is encoded is lost in capitals
+				}
+				for _, around := range [][2]string{{"", ""}, {"see ", " there"}, {"a/b/", "/c"}, {`{"content":"`, `"}`}, {"x", ""}, {"xy", ""}, {"xyz", "abc"}, {`\ud83d`, ""}, {"%4", ""}, {`\u00`, ""}} {
+					sent := around[0] + second(around[0]+first(value)+around[1]) + around[1]
+					var f *Found
+					if err := l.Check("body", []byte(sent)); !errors.As(err, &f) || f.Line != line || f.Where != "body" {
+						t.Errorf("%s in %s, %q: %v", one, two, around, err)
+					} else if strings.Contains(strings.ToLower(err.Error()), strings.ToLower(value)) {
+						t.Errorf("the message holds the value: %v", err)
+					}
+				}
+			}
+		}
+	}
+	for _, sent := range []string{"", "hello", "zone-of-test", "zone of tests", "%", "%zz", "\\", "\\u12", "\\ud83d", strings.Repeat("QUJD", 1000), "server-one"} {
+		if err := l.Check("url", []byte(sent)); err != nil {
+			t.Errorf("%q: %v", sent, err)
+		}
+	}
+}
+
+func TestExempt(t *testing.T) {
+	l := list(t)
+	for _, c := range []struct {
+		sent string
+		to   []string
+		ok   bool
+	}{
+		{"server-one.example", []string{"cloudflare"}, true},
+		{"server-one.example", []string{"other", "server-one.example"}, true},
+		{b64("a SERVER-one.example"), []string{"cloudflare"}, true},
+		{"server-one.example", []string{"ovh"}, false},
+		{"server-one.example", nil, false},
+		{"server-one.example zone-of-tests", []string{"cloudflare"}, false},
+		{"zone-of-tests", []string{"cloudflare", ""}, false},
+	} {
+		if err := l.Check("url", []byte(c.sent), c.to...); (err == nil) != c.ok {
+			t.Errorf("%s to %v: %v", c.sent, c.to, err)
+		}
+	}
+}
+
+func squeeze(t testing.TB, encoding, s string) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	var w io.WriteCloser = gzip.NewWriter(&b)
+	if encoding == "deflate" {
+		w = zlib.NewWriter(&b)
+	}
+	if _, err := io.WriteString(w, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func TestBody(t *testing.T) {
+	l := list(t)
+	value := "it is zone-of-tests"
+	twice := squeeze(t, "gzip", string(squeeze(t, "deflate", value)))
+	for name, c := range map[string]struct {
+		encoding string
+		body     []byte
+	}{
+		"plain": {"", []byte(value)}, "gzip": {"gzip", squeeze(t, "gzip", value)}, "deflate": {"Deflate", squeeze(t, "deflate", value)},
+		"twice": {"deflate, gzip", twice}, "not text": {"", []byte("\xff\x00" + value)}, "a wrong encoding": {"gzip", []byte(value)},
+		"an unknown encoding": {"br", []byte(value)}, "cut": {"gzip", squeeze(t, "gzip", value+strings.Repeat(" and more", 50))[:60]},
+	} {
+		for _, allow := range []bool{false, true} {
+			var f *Found
+			if err := l.Body(c.encoding, c.body, 1000, allow); !errors.As(err, &f) {
+				t.Errorf("%s, allow %v: %v", name, allow, err)
+			}
+		}
+	}
+	for name, c := range map[string]struct {
+		encoding string
+		body     []byte
+	}{
+		"not text": {"", []byte("\x89PNG\x00")}, "not UTF-8": {"", []byte("caf\xe9")}, "a wrong encoding": {"gzip", []byte("hello")},
+		"an unknown encoding": {"zstd", []byte("hello")}, "too large": {"gzip", squeeze(t, "gzip", strings.Repeat("a", 5000))},
+		"cut": {"gzip", squeeze(t, "gzip", "hello")[:20]},
+	} {
+		var u *Unreadable
+		if err := l.Body(c.encoding, c.body, 1000, false); !errors.As(err, &u) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err := l.Body(c.encoding, c.body, 1000, true); err != nil {
+			t.Errorf("%s, allowed: %v", name, err)
+		}
+	}
+	for encoding, body := range map[string][]byte{
+		"": []byte(`{"title":"\u00e9t\u00e9"}`), "identity": nil, "gzip": squeeze(t, "gzip", "hello"), "deflate , gzip": squeeze(t, "gzip", string(squeeze(t, "deflate", "x"))),
+	} {
+		if err := l.Body(encoding, body, 1000, false); err != nil {
+			t.Errorf("%q: %v", encoding, err)
+		}
+	}
+}
+
+// A value is found whatever is around it, plain or encoded.
+func FuzzCheck(f *testing.F) {
+	f.Add("before ", " after", uint8(5))
+	f.Add("\\", "%", uint8(1))
+	f.Add("QUJ", "=\n", uint8(3))
+	l := list(f)
+	order := []func(string) string{same, percent, escaped, b64, b64url, wide}
+	f.Fuzz(func(t *testing.T, before, after string, way uint8) {
+		before = strings.TrimRight(before, `\`) // one more would make a plain \ of the first escape
+		first, second := order[int(way)%len(order)], order[int(way)/len(order)%len(order)]
+		if l.Check("body", []byte(before+after)) != nil {
+			return
+		}
+		if err := l.Check("body", []byte(second(before+first("zone-of-tests")+after))); err == nil {
+			t.Errorf("not found between %q and %q, encoded in way %d", before, after, way)
+		}
+	})
+}
+
+func BenchmarkCheck(b *testing.B) {
+	var values strings.Builder
+	for i := range 40 {
+		fmt.Fprintf(&values, "made-up-value-%d\n", i)
+	}
+	l, err := Parse(strings.NewReader(values.String()))
+	if err != nil {
+		b.Fatal(err)
+	}
+	code := []byte(strings.Repeat("\tif err := l.Check(\"body\", []byte(sent)); err != nil { return err }\n", 14_000)) // 1 MB
+	for name, sent := range map[string][]byte{"code": code, "base64": []byte(base64.StdEncoding.EncodeToString(code))} {
+		b.Run(name, func(b *testing.B) {
+			b.SetBytes(int64(len(sent)))
+			for b.Loop() {
+				if err := l.Check("body", sent); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
