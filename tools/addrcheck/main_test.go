@@ -23,6 +23,9 @@ func TestRefused(t *testing.T) {
 		"ip6:" + v6, "host:" + v6, "- " + private + ":8080:80", `"\n` + private + `"`, private + ".nip.io", private + "-eth0",
 		ip(9, 7, 168, 192) + ".in-addr.arpa", addr("ip-192", "-168-7-9.internal"), private + ".." + private,
 		private + "-" + public, "/" + private + "/",
+		"http%3A%2F%2F" + private + "%2Fx", "http%3a%2f%2f" + private, "%5B" + v6 + "%5D", `"a\u003d` + private + `\u0022"`,
+		`\u0022` + v6 + `\u0022`, `\x3d` + private, "\x1b[32m" + private + "\x1b[0m", "\x1b[01;31m\x1b[K" + v6 + "\x1b[m",
+		`\u001b[32m` + private, `\033[1;32m` + private, "%" + ip(10, 1, 2, 3),
 	} {
 		if !refused(line, allowed) {
 			t.Errorf("let through: %s", line)
@@ -34,6 +37,8 @@ func TestRefused(t *testing.T) {
 		"@3d3c42e5aac5ba805825da76410c181273ba90b1", "v" + public, "",
 		"::add-mask::x", "::add-path::", "Chrome/131.0.0.0", "1.2.3.4-rc1", "a::b", "std::cout", "aa:bb:cc:dd:ee:ff",
 		"host:127.0.0.1:80", "1.2.0.192.in-addr.arpa", "ip-192-0-2-1.internal", "::ffff:192.0.2.1",
+		"http%3A%2F%2F192.0.2.10%2Fx", "%5B2001:db8::1%5D", `\u003d127.0.0.1`, "\x1b[32m127.0.0.1\x1b[0m",
+		"%20v" + public, `\u0022v` + public, "\x1b[32mv" + public, "\x1b[32m1.2.3.4-rc1",
 	} {
 		if refused(line, allowed) {
 			t.Errorf("refused: %s", line)

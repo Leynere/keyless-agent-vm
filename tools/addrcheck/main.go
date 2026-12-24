@@ -33,6 +33,7 @@ var documentation = []netip.Prefix{
 
 var (
 	escapes    = regexp.MustCompile(`\\[nrt]`)
+	encoded    = regexp.MustCompile(`%[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\x[0-9A-Fa-f]{2}|\[[0-9;]*[mK]`) // the last: a terminal's colors
 	v4         = regexp.MustCompile(`[0-9]{1,3}(?:\.[0-9]{1,3}){3}`)
 	v6         = regexp.MustCompile(`[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*`)
 	dashed     = regexp.MustCompile(`(?i)\bip-([0-9]{1,3}(?:-[0-9]{1,3}){3})\b`) // the host names some clouds give
@@ -107,6 +108,12 @@ func text(b []byte) (string, bool) {
 
 func refused(line string, allowed map[string]bool) bool {
 	line = escapes.ReplaceAllString(line, "  ")
+	// An encoded character ends with a letter or a digit, which would make the address after it part of a name. The line is
+	// read as it is too: a "%" can also come just before an address, whose first two digits are then no code.
+	return holdsRefused(line, allowed) || holdsRefused(encoded.ReplaceAllString(line, " "), allowed)
+}
+
+func holdsRefused(line string, allowed map[string]bool) bool {
 	for _, m := range v4.FindAllStringIndex(line, -1) {
 		word, before, after := line[m[0]:m[1]], line[:m[0]], line[m[1]:]
 		if partOfVersion(word, before, after) {
