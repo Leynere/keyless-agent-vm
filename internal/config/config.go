@@ -144,7 +144,7 @@ func ParseSandbox(r io.Reader, name string) (*Sandbox, error) {
 		return nil, err
 	}
 	if s.Name != name {
-		return nil, fmt.Errorf("name: %q in the config of %q: the file and the sandbox have the same name", s.Name, name)
+		return nil, fmt.Errorf("name: it is not %q: the file and the sandbox have the same name", name)
 	}
 	paths := map[string]string{"instructions": s.Instructions}
 	if s.Agents.ClaudeCode != nil {
@@ -158,9 +158,9 @@ func ParseSandbox(r io.Reader, name string) (*Sandbox, error) {
 		}
 	}
 	hosts := map[string]bool{}
-	for _, w := range s.Network.Write {
+	for i, w := range s.Network.Write {
 		if hosts[w.Host] {
-			return nil, fmt.Errorf("network.write: %s is given twice", w.Host)
+			return nil, fmt.Errorf("network.write.%d: this host is given twice", i)
 		}
 		hosts[w.Host] = true
 	}
@@ -414,7 +414,7 @@ func problem(k jsonschema.ErrorKind) string {
 		slices.Sort(keys)
 		return "unknown key: " + strings.Join(slices.Compact(keys), ", ")
 	case *kind.Not:
-		return "is refused: a repo is written without .git, and a sandbox does not have the name of a device of Windows (nul, con)"
+		return "is refused: a repo is written without .git, and a sandbox is called neither settings (settings.yaml is the CLI's own) nor as a device of Windows (nul, con)"
 	case *kind.Type, *kind.Required, *kind.MinProperties, *kind.MinItems, *kind.UniqueItems,
 		*kind.MinLength, *kind.MaxLength:
 		return k.LocalizedString(message.NewPrinter(language.English))

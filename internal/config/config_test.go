@@ -93,6 +93,7 @@ func TestSandboxRefused(t *testing.T) {
 		"a second document":              {"      - OWNER/REPO", "      - OWNER/REPO\n---\nname: other", "more than one document"},
 		"a name that is not a file name": {"name: dev", "name: ../dev", "name: does not match"},
 		"the name of another sandbox":    {"name: dev", "name: prod", "same name"},
+		"the name of the settings":       {"name: dev", "name: settings", "settings.yaml is the CLI's own"},
 		"a name Windows keeps":           {"name: dev", "name: nul", "device of Windows"},
 		"a name of 33 characters":        {"name: dev", "name: " + strings.Repeat("a", 33), "name: maxLength"},
 		"processors as text":             {"cpus: 2", "cpus: two", "resources.cpus"},
@@ -188,6 +189,15 @@ func TestNoValueInErrors(t *testing.T) {
 		}
 	}
 	doc = example(t, "dev.yaml")
+	// Values that pass the schema, refused later: a key can look like a name or a host.
+	hex := strings.Repeat("ab12", 8)
+	for from, to := range map[string]string{
+		"name: dev": "name: " + hex, "write: []": "write: [{ host: " + hex + ".example }, { host: " + hex + ".example }]",
+	} {
+		if _, err := ParseSandbox(strings.NewReader(change(t, doc, from, to)), "dev"); err == nil || strings.Contains(err.Error(), hex) {
+			t.Errorf("%s: %v", to, err)
+		}
+	}
 	for from, to := range map[string]string{
 		"OWNER/REPO": "https://x:" + key + "@example.com/a/b", "account: bot": "account: " + key, "runtime: docker-sandboxes": "runtime: " + key,
 		"lifetime: 30d": "lifetime: " + key, "write: []": "write: [{ host: " + key + " }]", "cpus: 2": "cpus: " + key,

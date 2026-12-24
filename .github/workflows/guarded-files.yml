@@ -50,7 +50,7 @@ jobs:
             -e '(^|/)\.(pre-commit-config|gitleaks|golangci|yamllint|gitattributes|gitmodules)[^/]*$' \
             -e '(^|/)zizmor\.ya?ml$' \
             -e '(^|/)(\.claude|\.vscode)(/|$)' \
-            -e '(^|/)(\.mcp\.json|agents\.md|claude\.md)$' \
+            -e '(^|/)(\.mcp\.json|agents(\.[^/]*)?\.md|claude(\.[^/]*)?\.md)$' \
             -e '^(\.github|scripts|tools)(/|$)' \
             <<<"$changed" || true)"
           if [ -z "$guarded" ]; then

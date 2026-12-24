@@ -6,7 +6,14 @@ count=0
 for package in $(go list ./...); do
   while read -r target; do
     echo "== $package $target ($time)"
-    go test "$package" -run '^$' -fuzz "^$target\$" -fuzztime "$time"
+    if ! go test "$package" -run '^$' -fuzz "^$target\$" -fuzztime "$time"; then
+      # Go only names the file of the input that failed, and a runner is thrown away: its content goes in the log.
+      folder="$(go list -f '{{.Dir}}' "$package")/testdata/fuzz/$target"
+      if [ -d "$folder" ]; then
+        (cd "$folder" && git ls-files --others . | while read -r input; do echo "== $folder/$input"; cat "$input"; done)
+      fi
+      exit 1
+    fi
     count=$((count + 1))
   done < <(go test "$package" -list '^Fuzz' | grep '^Fuzz' || true)
 done
