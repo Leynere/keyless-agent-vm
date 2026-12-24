@@ -19,7 +19,8 @@ const shortest = 4 // characters of a value: a shorter one would be found everyw
 // List is the forbidden-values list. My git hook reads the same file: the format is the same on both sides.
 type List struct {
 	entries []entry
-	length  int // of the shortest value, in bytes
+	length  int  // of the shortest value, in bytes
+	accents bool // some value is not plain ASCII
 }
 
 type entry struct {
@@ -59,6 +60,7 @@ func Parse(r io.Reader) (*List, error) {
 		}
 		l.entries = append(l.entries, e)
 		l.length = min(l.length, len(value))
+		l.accents = l.accents || len(value) != utf8.RuneCountInString(value)
 	}
 	if len(l.entries) == 0 {
 		return nil, errors.New("the forbidden-values list holds no value")
@@ -89,37 +91,83 @@ func (e *Unreadable) Error() string {
 // base64. A value is not looked for when its entry names one of the services the request goes to. For a service where what
 // is written can become public, such as GitHub, the caller names none.
 func (l *List) Check(where string, content []byte, to ...string) error {
-	if line := l.find(content, to, 0); line > 0 {
-		return &Found{line, where}
+	s := search{List: l, to: to, left: effort(content)}
+	s.find(content, 0)
+	switch {
+	case s.found > 0:
+		return &Found{s.found, where}
+	case s.left < 0:
+		return errTangled
 	}
 	return nil
 }
 
+// Holds says whether a text holds a value, whatever it is sent to, or cannot be read whole: for the log. It always looks to
+// the end, so the time it takes tells the sandbox nothing.
+func (l *List) Holds(text string) bool {
+	s := search{List: l, all: true, left: effort([]byte(text))}
+	s.find([]byte(text), 0)
+	return s.found > 0 || s.left < 0
+}
+
 const layers = 3 // encodings one inside another
 
-func (l *List) find(b []byte, to []string, layer int) int {
+// errTangled refuses what is made to keep a processor busy. No setting allows it: the values were not looked for everywhere.
+var errTangled = errors.New("this request has too many encodings one inside another to be checked against the forbidden values")
+
+// effort is how many bytes may be read, decoded ones included, to check a content. Base64 takes about 5 times its size.
+func effort(content []byte) int { return 1<<20 + 30*len(content) }
+
+type search struct {
+	*List
+	to    []string
+	all   bool // go on after the first value
+	left  int  // of the effort
+	found int  // the line of a value, or 0
+}
+
+func (s *search) over() bool { return s.left < 0 || s.found > 0 && !s.all }
+
+func (s *search) match(b []byte) {
 	low := lower(b)
-	for _, e := range l.entries {
-		if bytes.Contains(low, e.value) && !slices.ContainsFunc(to, func(s string) bool { return slices.Contains(e.services, s) }) {
-			return e.line
-		}
-	}
-	if layer == layers {
-		return 0
-	}
-	for _, decode := range []func([]byte) []byte{unpercent, unescape, unwide} {
-		if plain := decode(b); plain != nil {
-			if line := l.find(plain, to, layer+1); line > 0 {
-				return line
+	for _, e := range s.entries {
+		if bytes.Contains(low, e.value) && !slices.ContainsFunc(s.to, func(to string) bool { return slices.Contains(e.services, to) }) {
+			s.found = e.line
+			if !s.all {
+				return
 			}
 		}
 	}
-	line := 0
-	unbase64(b, l.length*4/3, func(plain []byte) bool { // three bytes make four characters
-		line = l.find(plain, to, layer+1)
-		return line > 0
+}
+
+func (s *search) find(b []byte, layer int) {
+	if s.left -= len(b); s.over() {
+		return
+	}
+	s.match(b)
+	if s.accents && !s.over() {
+		if plain := latin(b); plain != nil {
+			s.match(plain)
+		}
+	}
+	if layer == layers {
+		return
+	}
+	for _, decode := range []func([]byte) []byte{unpercent, unform, unescape, unwide} {
+		if s.over() {
+			return
+		}
+		if plain := decode(b); plain != nil {
+			s.find(plain, layer+1)
+		}
+	}
+	if s.over() {
+		return
+	}
+	unbase64(b, s.length*4/3, func(plain []byte) bool { // three bytes make four characters
+		s.find(plain, layer+1)
+		return s.over()
 	})
-	return line
 }
 
 // Body checks the body of a request once decompressed as its Content-Encoding says. One that is not text could hide a
@@ -130,8 +178,11 @@ func (l *List) Body(encoding string, body []byte, limit int64, allow bool, to ..
 	if err == nil && (!utf8.Valid(plain) || bytes.IndexByte(plain, 0) >= 0) {
 		err = &Unreadable{"it is not text"}
 	}
-	for _, b := range [][]byte{body, plain} {
-		if err := l.Check("body", b, to...); err != nil {
+	if err := l.Check("body", body, to...); err != nil {
+		return err
+	}
+	if !bytes.Equal(body, plain) {
+		if err := l.Check("body", plain, to...); err != nil {
 			return err
 		}
 	}

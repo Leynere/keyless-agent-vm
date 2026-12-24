@@ -40,6 +40,8 @@ type lab struct {
 	log    *safe
 	stops  chan *values.Found
 
+	refusal string // the text of the last one that raw got
+
 	mu  sync.Mutex
 	got []*http.Request // what the servers received, bodies read
 }
@@ -97,7 +99,7 @@ func newLab(t *testing.T, change func(*Config)) *lab {
 	t.Cleanup(plain.Close)
 	t.Cleanup(secure.Close)
 
-	list, err := values.Parse(strings.NewReader(value + "\tdns\nhome.example.com\thome.example.com\n"))
+	list, err := values.Parse(strings.NewReader(value + "\tdns\nhome.example.com\thome.example.com\nforge.example.com\tforge.example.com\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,12 +112,13 @@ func newLab(t *testing.T, change func(*Config)) *lab {
 		t.Fatal(err)
 	}
 	all := fake{"example.com.": {public}, "write.example.com.": {public}, "mcp.example.com.": {public}, "api.example.com.": {public}, "model.example.com.": {public},
-		"home.example.com.": {public}, "inside.example.com.": {v4(127, 0, 0, 1)}, "self.example.com.": {public}}
+		"home.example.com.": {public}, "forge.example.com.": {public}, "inside.example.com.": {v4(127, 0, 0, 1)}, "self.example.com.": {public}}
 	c := Config{
 		Password: password, Authority: authority, Side: func() Side { return side }, Resolver: all, Values: list, MaxBody: 10_000,
 		Log: slog.New(slog.NewJSONHandler(l.log, nil)), OnStop: func(f *values.Found) { l.stops <- f },
 		Rules: map[string]*Rule{
-			"write.example.com": WriteHost(false), "mcp.example.com": WriteHost(true),
+			"write.example.com": WriteHost("write.example.com", false), "mcp.example.com": WriteHost("mcp.example.com", true),
+			"forge.example.com": WriteHost("forge.example.com", false),
 			"api.example.com": {Services: []string{"dns"}, LogPath: true, Admit: func(r *http.Request) error {
 				r.Header.Del("Cookie")
 				r.Header.Set("Authorization", "Bearer sandbox")
@@ -318,6 +321,9 @@ func TestIdentity(t *testing.T) {
 	if _, answer := l.raw("GET http://api.example.com/ HTTP/1.1\r\nHost: api.example.com\r\nAUTH\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"); answer != 403 {
 		t.Errorf("a chunked read on a host with a rule: %v", answer)
 	}
+	if status, _ := l.send("GET", "https://forge.example.com/", ""); status != 200 {
+		t.Errorf("a host of mine in network.write: %d", status)
+	}
 	if status, _ := l.send("GET", "https://home.example.com/", ""); status != 200 {
 		t.Errorf("a host's own name, in a request to it: %d", status)
 	}
@@ -337,6 +343,10 @@ func TestForbiddenValue(t *testing.T) {
 		"in a POST refused":  {"POST", "https://write.example.com/" + value, "x"},
 		"my host elsewhere":  {"GET", "https://example.com/?host=home.example.com", ""},
 		"in a host":          {"GET", "https://" + value + ".example.com/", ""},
+		"in a long URL":      {"GET", "https://api.example.com/home.example.com/" + strings.Repeat("a", maxURL), ""},
+		"on a low port":      {"GET", "http://example.com:25/" + value, ""},
+		"before a wrong use": {"GET", "https://example.com/" + value, "", "Expect", "x"},
+		"in a method":        {strings.ToUpper(value), "https://example.com/", ""},
 		"in a path logged":   {"GET", "https://api.example.com/home.example.com", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -376,7 +386,7 @@ func TestForbiddenValue(t *testing.T) {
 		})
 	}
 	l := newLab(t, func(c *Config) { c.Stopped = true })
-	if status, _ := l.send("GET", "http://example.com/", ""); status != 403 {
+	if status, _ := l.send("GET", "http://example.com/not-looked-at", ""); status != 403 || strings.Contains(l.log.String(), "example.com") {
 		t.Errorf("a proxy started closed answers %d", status)
 	}
 }
@@ -398,6 +408,10 @@ func (l *lab) raw(text string) (net.Conn, int) {
 	if err != nil {
 		return c, 0
 	}
+	if answer.StatusCode != http.StatusOK {
+		text, _ := io.ReadAll(answer.Body)
+		l.refusal = string(text)
+	}
 	return c, answer.StatusCode
 }
 
@@ -413,6 +427,9 @@ func TestOnlyItsSandbox(t *testing.T) {
 		if _, answer := l.raw(text); answer != 407 {
 			t.Errorf("without a password: %v", answer)
 		}
+	}
+	if out := l.log.String(); strings.Count(out, "no password") != 5 {
+		t.Errorf("the log misses a try: %s", out)
 	}
 	if _, answer := l.raw("GET / HTTP/1.1\r\nHost: example.com\r\nAUTH\r\n\r\n"); answer != 400 {
 		t.Errorf("not a proxy's request: %v", answer)
@@ -461,6 +478,145 @@ func TestTunnelKeepsItsHost(t *testing.T) {
 		if err != nil || answer.StatusCode != want {
 			t.Errorf("%q: %v, %v", request, answer, err)
 		}
+	}
+}
+
+// The path that a rule judges is the one that leaves.
+func TestPathAsSent(t *testing.T) {
+	l := newLab(t, nil)
+	for _, target := range []string{"x:http://other.example/admin", "x:*", "*"} {
+		c, _ := l.raw("CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\nAUTH\r\n\r\n")
+		s := tls.Client(c, &tls.Config{ServerName: "api.example.com", RootCAs: l.roots, NextProtos: []string{"http/1.1"}})
+		if _, err := io.WriteString(s, "GET "+target+" HTTP/1.1\r\nHost: api.example.com\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		answer, err := http.ReadResponse(bufio.NewReader(s), nil) //nolint:bodyclose // the connection is closed by raw
+		if err != nil || answer.StatusCode == 200 {
+			t.Errorf("%s: %v, %v", target, answer, err)
+		}
+	}
+	git := []string{"Content-Type", "application/x-git-upload-pack-request"}
+	if status, _ := l.send("POST", "https://write.example.com/api/files/x%2Fgit-upload-pack", "x", git...); status != 403 {
+		t.Errorf("a path that only looks like git's once decoded: %d", status)
+	}
+	if got := l.received(); len(got) > 0 {
+		t.Errorf("left: %s", got[0].RequestURI)
+	}
+}
+
+func TestLoginStaysSafe(t *testing.T) {
+	l := newLab(t, nil)
+	for _, to := range []string{"http://api.example.com/", "https://api.example.com:8443/", "http://api.example.com:443/", "http://model.example.com/"} {
+		if status, _ := l.send("GET", to, ""); status != 403 {
+			t.Errorf("%s: %d", to, status)
+		}
+	}
+	if got := l.received(); len(got) > 0 {
+		t.Errorf("the login left in clear, or to another port: %v", got[0].Header)
+	}
+	l.client = l.clientOf(password, false)
+	if status, _ := l.send("GET", "https://api.example.com/", "", "Connection", "Authorization, X-A", "X-A", "1"); status != 200 {
+		t.Fatalf("%d", status)
+	}
+	if got := l.received(); len(got) != 1 || got[0].Header.Get("Authorization") != "Bearer sandbox" || got[0].Header.Get("X-A") != "" {
+		t.Errorf("the client removed the sandbox's login: %v", got)
+	}
+}
+
+func TestFailuresSayLittle(t *testing.T) {
+	l := newLab(t, nil)
+	l.connect = func(context.Context, netip.AddrPort) (net.Conn, error) {
+		return nil, errors.New("read tcp my-address->theirs: reset, for " + value)
+	}
+	for _, to := range []string{"https://example.com/", "https://nowhere.example.com/"} {
+		if status, body := l.send("GET", to, ""); status != 502 || strings.Contains(body, "my-address") || strings.Contains(body, "not found\n") {
+			t.Errorf("%s: %d %s", to, status, body)
+		}
+	}
+	if status, body := l.send("GET", "http://127.0.0.1/", ""); status != 502 || !strings.Contains(body, "my machine") {
+		t.Errorf("a refusal does not say why: %d %s", status, body)
+	}
+	if out := l.log.String(); strings.Count(out, `"msg":"failed"`) != 3 || strings.Contains(out, value) || strings.Contains(out, "passed") {
+		t.Errorf("the log: %s", out)
+	}
+}
+
+func TestBodiesAreBounded(t *testing.T) {
+	l := newLab(t, nil)
+	// Refused by its path: before the body has come.
+	if _, status := l.raw("POST http://write.example.com/x HTTP/1.1\r\nHost: write.example.com\r\nAUTH\r\nContent-Length: 9000\r\n\r\n"); status != 403 {
+		t.Errorf("the proxy waits for the body of a request it refuses: %d", status)
+	}
+	for range 20 { // the memory comes back, more than there is
+		if status, _ := l.send("POST", "https://mcp.example.com/", strings.Repeat("a", 9000)); status != 200 {
+			t.Fatalf("%d", status)
+		}
+	}
+	for range 100 {
+		if l.held.mu.Lock(); l.held.left == 4*l.MaxBody {
+			l.held.mu.Unlock()
+			break
+		}
+		l.held.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if l.held.left != 4*l.MaxBody {
+		t.Errorf("%d bytes left of %d", l.held.left, 4*l.MaxBody)
+	}
+	b := &budget{left: 10, freed: make(chan struct{})}
+	if err := b.take(t.Context(), 8); err != nil {
+		t.Fatal(err)
+	}
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := b.take(ended, 3); err == nil {
+		t.Error("more is taken than there is")
+	}
+	go b.give(8)
+	if err := b.take(t.Context(), 10); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestConnectionsAreBounded(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inner.Close() //nolint:errcheck // the end
+	l := &limited{inner, make(chan struct{}, 1)}
+	accepted := make(chan net.Conn, 2)
+	go func() {
+		for range 2 {
+			if c, err := l.Accept(); err == nil {
+				accepted <- c
+			}
+		}
+	}()
+	for range 2 {
+		c, err := net.Dial("tcp", inner.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer shut(c)
+	}
+	first := <-accepted
+	select {
+	case <-accepted:
+		t.Error("a second connection is taken")
+	case <-time.After(50 * time.Millisecond):
+	}
+	shut(first)
+	shut(first)
+	shut(<-accepted)
+}
+
+func TestClosedStaysClosed(t *testing.T) {
+	l := newLab(t, nil)
+	_ = l.Close()
+	l.Resume()
+	if _, _, ok := l.begin(t.Context()); ok {
+		t.Error("Resume opens a closed proxy")
 	}
 }
 
@@ -541,6 +697,15 @@ func TestOpen(t *testing.T) {
 	// The hosts with a rule keep it.
 	if status, _ := l.send("DELETE", "http://write.example.com/", ""); status != 403 {
 		t.Errorf("a write host: %d", status)
+	}
+	if _, status := l.raw("CONNECT example.com:23 HTTP/1.1\r\nHost: a\r\nAUTH\r\n\r\n"); status != 502 || l.refusal == "" || strings.Contains(l.refusal, "the test") {
+		t.Errorf("a failed connection says too much: %d %s", status, l.refusal)
+	}
+	if _, status := l.raw("CONNECT " + value + ".example.com:22 HTTP/1.1\r\nHost: a\r\nAUTH\r\n\r\n"); status != 502 {
+		t.Errorf("a name with no server: %d", status)
+	}
+	if out := l.log.String(); strings.Contains(out, value) || !strings.Contains(out, `"method":"CONNECT","status":200`) {
+		t.Errorf("the log: %s", out)
 	}
 	idle, _ := l.raw("CONNECT example.com:22 HTTP/1.1\r\nHost: example.com:22\r\nAUTH\r\n\r\n")
 	if status, _ := l.send("GET", "https://api.example.com/?q=home.example.com", ""); status != 403 {

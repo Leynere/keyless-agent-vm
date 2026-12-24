@@ -75,6 +75,11 @@ func (s Side) Refused(a netip.Addr) error {
 	return nil
 }
 
+// refusal is an error whose text the sandbox may read: it tells nothing of my side.
+type refusal struct{ error }
+
+func (r refusal) Unwrap() error { return r.error }
+
 // Resolver finds the addresses of a name: *net.Resolver.
 type Resolver interface {
 	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
@@ -89,13 +94,13 @@ var label = regexp.MustCompile(`^[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?$`)
 func (s Side) Resolve(ctx context.Context, r Resolver, host string) ([]netip.Addr, error) {
 	if a, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")); err == nil {
 		if err := s.Refused(a); err != nil {
-			return nil, fmt.Errorf("%s: %w", a, err)
+			return nil, refusal{fmt.Errorf("%s: %w", a, err)}
 		}
 		return []netip.Addr{a.Unmap()}, nil
 	}
 	name, err := hostName(host)
 	if err != nil {
-		return nil, err
+		return nil, refusal{err}
 	}
 	addrs, err := r.LookupNetIP(ctx, "ip", name+".") // with the last dot, no search domain of my machine is added
 	if err != nil {
@@ -106,7 +111,7 @@ func (s Side) Resolve(ctx context.Context, r Resolver, host string) ([]netip.Add
 	}
 	for i, a := range addrs {
 		if err := s.Refused(a); err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
+			return nil, refusal{fmt.Errorf("%s: %w", name, err)}
 		}
 		addrs[i] = a.Unmap()
 	}

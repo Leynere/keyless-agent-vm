@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,12 @@ import (
 // TestHost is a name that no server has: the proxy answers it itself, so the CLI's self-test can see that the sandbox's
 // traffic comes through here.
 const TestHost = "self-test.keyless-agent-vm.invalid"
+
+const (
+	maxConns = 500             // open at one time
+	bodyTime = 5 * time.Minute // to receive a body that is held
+	halfTime = 5 * time.Minute // for the end of a tunnel once one side is done
+)
 
 // Config is what one sandbox's proxy needs.
 type Config struct {
@@ -56,8 +63,12 @@ type Proxy struct {
 	tunnels  *tunnels
 	connect  func(context.Context, netip.AddrPort) (net.Conn, error)
 
+	held   *budget       // by the bodies being checked or sent
+	checks chan struct{} // the heads and bodies checked at one time: a crafted one takes a processor for a while
+
 	mu      sync.Mutex
 	stopped bool
+	closed  bool
 	running context.Context // of every request and tunnel, ended by a stop
 	cut     context.CancelFunc
 	test    string // the value the self-test must send
@@ -69,7 +80,11 @@ func New(c Config) (*Proxy, error) {
 	if len(c.Password) < 32 || c.Authority == nil || c.Side == nil || c.Resolver == nil || c.Values == nil || c.MaxBody <= 0 || c.Log == nil {
 		return nil, errors.New("the proxy misses a part of its config")
 	}
-	p := &Proxy{Config: c, password: sha256.Sum256([]byte(c.Password)), stopped: c.Stopped, tunnels: &tunnels{ready: make(chan net.Conn), closed: make(chan struct{})}}
+	p := &Proxy{
+		Config: c, password: sha256.Sum256([]byte(c.Password)), stopped: c.Stopped,
+		tunnels: &tunnels{ready: make(chan net.Conn), closed: make(chan struct{})},
+		held:    &budget{left: 4 * c.MaxBody, freed: make(chan struct{})}, checks: make(chan struct{}, max(1, runtime.NumCPU()/4)),
+	}
 	p.running, p.cut = context.WithCancel(context.Background())
 	dialer := &net.Dialer{Timeout: 15 * time.Second}
 	p.connect = func(ctx context.Context, to netip.AddrPort) (net.Conn, error) {
@@ -87,8 +102,11 @@ func New(c Config) (*Proxy, error) {
 			r.Header.Del("Alt-Svc") // another way to the server, not through here
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) { refuse(w, http.StatusBadGateway, err) },
-		ErrorLog:     slog.NewLogLogger(slog.DiscardHandler, slog.LevelError), // its lines hold URLs
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			w.(*counter).cause = err
+			refuse(w, http.StatusBadGateway, forSandbox(err))
+		},
+		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError), // its lines hold URLs
 	}
 	quiet := slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)
 	p.outer = &http.Server{Handler: http.HandlerFunc(p.serveOuter), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute, MaxHeaderBytes: 32 << 10, ErrorLog: quiet}
@@ -105,14 +123,14 @@ func New(c Config) (*Proxy, error) {
 // Serve answers the sandbox until Close.
 func (p *Proxy) Serve(l net.Listener) error {
 	go p.inner.Serve(p.tunnels) //nolint:errcheck // it ends with Close
-	return p.outer.Serve(l)
+	return p.outer.Serve(&limited{l, make(chan struct{}, maxConns)})
 }
 
 // Close ends everything at once.
 func (p *Proxy) Close() error {
 	p.mu.Lock()
 	p.cut()
-	p.stopped = true
+	p.stopped, p.closed = true, true
 	p.mu.Unlock()
 	return errors.Join(p.outer.Close(), p.inner.Close())
 }
@@ -121,7 +139,7 @@ func (p *Proxy) Close() error {
 func (p *Proxy) Resume() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.stopped {
+	if p.stopped && !p.closed {
 		p.stopped = false
 		p.running, p.cut = context.WithCancel(context.Background())
 	}
@@ -166,6 +184,20 @@ func (p *Proxy) begin(ctx context.Context) (context.Context, context.CancelFunc,
 
 var errStopped = errors.New("a forbidden value was found in a request of this sandbox: its traffic is stopped until its owner looks and resumes it")
 
+// forSandbox gives what the sandbox may know of a failed connection. The rest of the error can name my machine's address or
+// its DNS server.
+func forSandbox(err error) error {
+	var own refusal
+	var cert *tls.CertificateVerificationError
+	switch {
+	case errors.As(err, &own):
+		return own
+	case errors.As(err, &cert):
+		return errors.New("the server's certificate is not valid")
+	}
+	return errors.New("the server was not found, cannot be reached or ended the connection")
+}
+
 func refuse(w http.ResponseWriter, status int, why error) {
 	http.Error(w, "keyless-agent-vm: "+why.Error(), status)
 }
@@ -174,6 +206,7 @@ func refuse(w http.ResponseWriter, status int, why error) {
 func (p *Proxy) serveOuter(w http.ResponseWriter, r *http.Request) {
 	_, password, _ := (&http.Request{Header: http.Header{"Authorization": r.Header["Proxy-Authorization"]}}).BasicAuth()
 	if sum := sha256.Sum256([]byte(password)); subtle.ConstantTimeCompare(sum[:], p.password[:]) != 1 {
+		p.Log.Info("refused", "why", "no password of the sandbox")
 		w.Header().Set("Proxy-Authenticate", `Basic realm="keyless-agent-vm"`)
 		refuse(w, http.StatusProxyAuthRequired, errors.New("this proxy is for its own sandbox"))
 		return
@@ -190,6 +223,7 @@ func (p *Proxy) serveOuter(w http.ResponseWriter, r *http.Request) {
 	}
 	host, port, err := split(r.URL.Host, 80)
 	if err != nil {
+		p.Log.Info("refused", "why", err.Error())
 		refuse(w, http.StatusBadRequest, err)
 		return
 	}
@@ -216,11 +250,13 @@ func split(hostport string, port uint16) (string, uint16, error) {
 func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	host, port, err := split(r.Host, 443)
 	if err != nil {
+		p.Log.Info("refused", "why", err.Error())
 		refuse(w, http.StatusBadRequest, err)
 		return
 	}
 	ctx, end, ok := p.begin(context.WithoutCancel(r.Context()))
 	if !ok {
+		p.Log.Info("refused", "why", "stopped")
 		refuse(w, http.StatusForbidden, errStopped)
 		return
 	}
@@ -229,8 +265,8 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	if whole {
 		if server, err = p.dialHost(ctx, host, port); err != nil {
 			end()
-			p.log(host, "CONNECT", http.StatusBadGateway, err)
-			refuse(w, http.StatusBadGateway, err)
+			p.Log.Info("failed", "host", p.shown(host), "port", port, "method", "CONNECT", "why", p.shown(err.Error()))
+			refuse(w, http.StatusBadGateway, forSandbox(err))
 			return
 		}
 	}
@@ -249,7 +285,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		}
 		end()
 	case whole:
-		p.log(host, "CONNECT", http.StatusOK, nil)
+		p.Log.Info("passed", "host", p.shown(host), "port", port, "method", "CONNECT", "status", http.StatusOK)
 		pass(ctx, client, server)
 		end()
 	default:
@@ -282,6 +318,7 @@ func pass(ctx context.Context, client, server net.Conn) {
 			} else {
 				_ = way[1].Close()
 			}
+			_ = way[1].SetReadDeadline(time.Now().Add(halfTime)) // a side that is gone looks like one that is done
 		})
 	}
 	both.Wait()
@@ -292,6 +329,7 @@ func (p *Proxy) serveInner(w http.ResponseWriter, r *http.Request) {
 	t := r.Context().Value(tunnelKey{}).(*tunnel)
 	host, port, err := split(r.Host, 443)
 	if err != nil || host != t.host || port != t.port && port != 443 {
+		p.Log.Info("refused", "why", "a request for another host than its tunnel's") // no name: it was not checked
 		refuse(w, http.StatusMisdirectedRequest, errors.New("the request's host is not the one the connection was opened to"))
 		return
 	}
@@ -300,22 +338,11 @@ func (p *Proxy) serveInner(w http.ResponseWriter, r *http.Request) {
 
 func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host string, port uint16) {
 	start := time.Now()
-	rule := p.Rules[host]
-	shown := func(s string) string { // the log holds no forbidden value either
-		if p.Values.Check("", []byte(s), host) != nil {
-			return "(holds a forbidden value)"
-		}
-		return s
-	}
-	line := []any{"host", shown(host), "port", port, "method", shown(method(r.Method)), "url_bytes", len(r.RequestURI)}
-	if rule != nil && rule.LogPath {
-		line = append(line, "path", shown(r.URL.EscapedPath()))
-	}
 	answer := &counter{ResponseWriter: w}
 	ctx, end, ok := p.begin(r.Context())
-	if !ok {
+	if !ok { // nothing is looked at, so that nothing can be learnt from a stopped proxy
+		p.Log.Info("refused", "why", "stopped")
 		refuse(answer, http.StatusForbidden, errStopped)
-		p.Log.Info("refused", append(line, "why", "stopped")...)
 		return
 	}
 	defer end()
@@ -323,27 +350,54 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host strin
 		p.selfTest(answer, r)
 		return
 	}
+	rule := p.Rules[host]
 	r = r.WithContext(ctx)
-	if err := p.admit(rule, r, host, port); err != nil {
+	r.URL.Scheme, r.URL.Host = scheme, net.JoinHostPort(host, strconv.Itoa(int(port)))
+	if scheme == "https" && port == 443 || scheme == "http" && port == 80 {
+		r.URL.Host = bracket(host)
+	}
+	r.Host = r.URL.Host
+	give, err := p.admit(answer, r, rule, host, port)
+	defer give()
+	// The line is written once the request is judged: a value that is looked for only to hide it from the log would let the
+	// sandbox test its guesses without being stopped.
+	line := []any{"host", p.shown(host), "port", port, "method", p.shown(method(r.Method)), "url_bytes", len(r.RequestURI)}
+	if path := r.URL.EscapedPath(); rule != nil && rule.LogPath && len(path) <= maxURL {
+		line = append(line, "path", p.shown(path))
+	}
+	if err != nil {
 		var found *values.Found
 		if errors.As(err, &found) {
 			p.stop(found)
 			line = append(line, "list_line", found.Line, "where", found.Where)
 			err = errStopped
 		}
-		refuse(answer, http.StatusForbidden, err)
 		p.Log.Info("refused", append(line, "why", err.Error())...)
+		if r.ProtoMajor == 1 && r.ContentLength != 0 {
+			w.Header().Set("Connection", "close") // or Go's server waits for the body before it answers
+		}
+		refuse(answer, http.StatusForbidden, err)
 		return
 	}
 	line = append(line, "sent_bytes", max(r.ContentLength, 0), "held_ms", time.Since(start).Milliseconds())
-	r.URL.Scheme, r.URL.Host = scheme, net.JoinHostPort(host, strconv.Itoa(int(port)))
-	if scheme == "https" && port == 443 || scheme == "http" && port == 80 {
-		r.URL.Host = bracket(host)
-	}
-	r.Host = r.URL.Host
-	// A stop, or a server that ends too soon, breaks the answer with this panic: it is the end of the request, logged too.
-	defer func() { p.Log.Info("passed", append(line, "status", answer.status, "received_bytes", answer.bytes)...) }()
+	// A stop, or a server that ends too soon, breaks the answer with a panic: it is the end of the request, logged too.
+	defer func() {
+		line = append(line, "status", answer.status, "received_bytes", answer.bytes)
+		if answer.cause != nil {
+			p.Log.Info("failed", append(line, "why", p.shown(answer.cause.Error()))...)
+			return
+		}
+		p.Log.Info("passed", line...)
+	}()
 	p.forward.ServeHTTP(answer, r)
+}
+
+// shown keeps the forbidden values out of the log.
+func (p *Proxy) shown(s string) string {
+	if p.Values.Holds(s) {
+		return "(holds a forbidden value)"
+	}
+	return s
 }
 
 func bracket(host string) string {
@@ -361,50 +415,102 @@ func method(m string) string {
 	return m
 }
 
-// admit applies the rules to a request, and changes it into what may leave.
-func (p *Proxy) admit(rule *Rule, r *http.Request, host string, port uint16) error {
+// admit applies the rules to a request, and changes it into what may leave. The function it gives back frees the memory of
+// the body, at the end of the request.
+func (p *Proxy) admit(w http.ResponseWriter, r *http.Request, rule *Rule, host string, port uint16) (func(), error) {
+	none := func() {}
 	if p.Open && rule == nil {
-		return nil // plain HTTP, like what passes in a tunnel
-	}
-	if port < 1024 && port != 80 && port != 443 {
-		return errors.New("only the ports 80, 443 and from 1024 speak HTTP")
-	}
-	if err := check(r); err != nil {
-		return err
+		return none, nil // plain HTTP, like what passes in a tunnel
 	}
 	exempt := []string{host} // its own name, in a request to it
 	if rule != nil {
 		exempt = rule.Services
 	}
+	// The values come first. After any other refusal, the time that one takes would tell a right guess from a wrong one.
 	if rule == nil || !rule.Unchecked {
-		if err := p.Values.Check("host", []byte(r.Host), exempt...); err != nil {
-			return err
-		}
-		if err := p.Values.Check("url", []byte(r.RequestURI), exempt...); err != nil {
-			return err
-		}
-		for name, all := range r.Header {
-			if err := p.Values.Check("headers", []byte(name+": "+strings.Join(all, "\n")), exempt...); err != nil {
-				return err
-			}
+		if err := p.checkHead(r, exempt); err != nil {
+			return none, err
 		}
 	}
-	if rule == nil {
-		return admitRead(r)
+	if err := check(r); err != nil {
+		return none, err
+	}
+	dropHop(r.Header)
+	switch {
+	case rule == nil && port < 1024 && port != 80 && port != 443:
+		return none, errors.New("only the ports 80, 443 and from 1024 speak HTTP")
+	case rule == nil:
+		return none, admitRead(r)
+	case !rule.Plain && (r.URL.Scheme != "https" || port != 443):
+		return none, errors.New("this host takes the sandbox's login: only over HTTPS, on port 443")
 	}
 	r.Header.Del("Expect") // Go's server has answered it
-	if rule.Unchecked || r.ContentLength == 0 {
-		return rule.Admit(r)
+	encoding := strings.Join(r.Header["Content-Encoding"], ",")
+	if err := rule.Admit(r); err != nil || rule.Unchecked || r.ContentLength == 0 {
+		return none, err
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, p.MaxBody))
+	return p.holdBody(w, r, encoding, exempt)
+}
+
+// turn waits for one of the few places to check in, so that a sandbox cannot take every processor.
+func (p *Proxy) turn(ctx context.Context) (func(), error) {
+	select {
+	case p.checks <- struct{}{}:
+		return func() { <-p.checks }, nil
+	case <-ctx.Done():
+		return nil, errStopped
+	}
+}
+
+func (p *Proxy) checkHead(r *http.Request, exempt []string) error {
+	done, err := p.turn(r.Context())
 	if err != nil {
-		return errors.New("the body is too large to be checked, or was cut")
-	}
-	r.Body, r.ContentLength, r.TransferEncoding = io.NopCloser(bytes.NewReader(body)), int64(len(body)), nil
-	if err := p.Values.Body(strings.Join(r.Header["Content-Encoding"], ","), body, p.MaxBody, p.Unreadable, exempt...); err != nil {
 		return err
 	}
-	return rule.Admit(r)
+	defer done()
+	for where, text := range map[string]string{"host": r.Host, "method": r.Method, "url": r.RequestURI} {
+		if err := p.Values.Check(where, []byte(text), exempt...); err != nil {
+			return err
+		}
+	}
+	for name, all := range r.Header {
+		if err := p.Values.Check("headers", []byte(name+": "+strings.Join(all, "\n")), exempt...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// holdBody reads a body whole and checks it.
+func (p *Proxy) holdBody(w http.ResponseWriter, r *http.Request, encoding string, exempt []string) (func(), error) {
+	large := errors.New("the body is too large to be checked, or was cut")
+	size := r.ContentLength
+	if size < 0 {
+		size = p.MaxBody
+	}
+	if size > p.MaxBody {
+		return func() {}, large
+	}
+	if err := p.held.take(r.Context(), size); err != nil {
+		return func() {}, large
+	}
+	give := sync.OnceFunc(func() { p.held.give(size) })
+	control := http.NewResponseController(w)
+	_ = control.SetReadDeadline(time.Now().Add(bodyTime))
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, size))
+	_ = control.SetReadDeadline(time.Time{})
+	if err != nil {
+		return give, large
+	}
+	p.held.give(size - int64(len(body)))
+	size = int64(len(body))
+	r.Body, r.ContentLength, r.TransferEncoding = io.NopCloser(bytes.NewReader(body)), int64(len(body)), nil
+	done, err := p.turn(r.Context())
+	if err != nil {
+		return give, err
+	}
+	defer done()
+	return give, p.Values.Body(encoding, body, p.MaxBody, p.Unreadable, exempt...)
 }
 
 func (p *Proxy) selfTest(w http.ResponseWriter, r *http.Request) {
@@ -417,15 +523,6 @@ func (p *Proxy) selfTest(w http.ResponseWriter, r *http.Request) {
 	}
 	p.seen = true
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func (p *Proxy) log(host, method string, status int, err error) {
-	line := []any{"host", host, "method", method, "status", status}
-	if err != nil {
-		p.Log.Info("refused", append(line, "why", err.Error())...)
-		return
-	}
-	p.Log.Info("passed", line...)
 }
 
 func (p *Proxy) dial(ctx context.Context, _, addr string) (net.Conn, error) {

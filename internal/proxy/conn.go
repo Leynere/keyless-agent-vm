@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"net"
 	"net/http"
 	"sync"
@@ -65,11 +66,73 @@ func (t *tunnels) Close() error {
 
 func (t *tunnels) Addr() net.Addr { return &net.TCPAddr{} }
 
+// limited is a listener with so many connections open at most: the next one waits.
+type limited struct {
+	net.Listener
+	slots chan struct{}
+}
+
+func (l *limited) Accept() (net.Conn, error) {
+	l.slots <- struct{}{}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.slots
+		return nil, err
+	}
+	return &slot{Conn: c, free: sync.OnceFunc(func() { <-l.slots })}, nil
+}
+
+type slot struct {
+	net.Conn
+	free func()
+}
+
+func (s *slot) Close() error {
+	defer s.free()
+	return s.Conn.Close()
+}
+
+func (s *slot) CloseWrite() error { return s.Conn.(interface{ CloseWrite() error }).CloseWrite() }
+
+// budget is the memory that all the bodies held at one time share.
+type budget struct {
+	mu    sync.Mutex
+	left  int64
+	freed chan struct{} // closed when some is given back
+}
+
+func (b *budget) take(ctx context.Context, n int64) error {
+	for {
+		b.mu.Lock()
+		if b.left >= n {
+			b.left -= n
+			b.mu.Unlock()
+			return nil
+		}
+		freed := b.freed
+		b.mu.Unlock()
+		select {
+		case <-freed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (b *budget) give(n int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.left += n
+	close(b.freed)
+	b.freed = make(chan struct{})
+}
+
 // counter remembers what an answer was, for the log.
 type counter struct {
 	http.ResponseWriter
 	status int
 	bytes  int64
+	cause  error // why there was no answer: not for the sandbox
 }
 
 func (c *counter) WriteHeader(status int) {

@@ -70,6 +70,16 @@ func same(s string) string { return s }
 
 var ways = map[string]func(string) string{
 	"plain": same, "upper": strings.ToUpper, "url": url.QueryEscape, "percent": percent, "json": escaped, "base64": b64, "base64 url": b64url, "utf-16": wide,
+	"real utf-16": func(s string) string {
+		var b []byte
+		for _, u := range utf16.Encode([]rune(s)) {
+			b = append(b, byte(u), byte(u>>8))
+		}
+		return string(b)
+	},
+	"yaml": func(s string) string {
+		return strings.ReplaceAll(wrap(b64("some text before it, "+s+", and after")), "\r\n", "\n\t    ")
+	},
 	"wrapped": func(s string) string { return wrap(b64("some text before it, " + s + ", and after")) },
 }
 
@@ -80,6 +90,9 @@ func TestCheck(t *testing.T) {
 			for two, second := range ways {
 				if two == "upper" && one != "plain" {
 					continue // what is encoded is lost in capitals
+				}
+				if one == "real utf-16" && (two == "json" || two == one) && line == 6 {
+					continue // the test's own encoders lose the bytes that are not UTF-8
 				}
 				for _, around := range [][2]string{{"", ""}, {"see ", " there"}, {"a/b/", "/c"}, {`{"content":"`, `"}`}, {"x", ""}, {"xy", ""}, {"xyz", "abc"}, {`\ud83d`, ""}, {"%4", ""}, {`\u00`, ""}} {
 					sent := around[0] + second(around[0]+first(value)+around[1]) + around[1]
@@ -96,6 +109,50 @@ func TestCheck(t *testing.T) {
 	for _, sent := range []string{"", "hello", "zone-of-test", "zone of tests", "%", "%zz", "\\", "\\u12", "\\ud83d", strings.Repeat("QUJD", 1000), "server-one"} {
 		if err := l.Check("url", []byte(sent)); err != nil {
 			t.Errorf("%q: %v", sent, err)
+		}
+	}
+}
+
+func TestLatin(t *testing.T) {
+	l := list(t)
+	for _, sent := range []string{"/%C9t%E9-Vps", "/%c9T%e9-vps", "\xc9t\xe9-Vps", b64("\xc9t\xe9-Vps")} {
+		if err := l.Check("url", []byte(sent)); err == nil {
+			t.Errorf("%q passes", sent)
+		}
+	}
+}
+
+// TestTangled: what is made to be slow to check is refused, soon, even where unreadable content may leave.
+func TestTangled(t *testing.T) {
+	l := list(t)
+	for name, unit := range map[string]string{
+		"escapes": "%0a+%5c%25%30%61+\\u0041+abcdefghijklmnopqrst\x00\xe9",
+		"nested":  b64(strings.Repeat("%0a+%25%30a+abcdefghijklmnopqrstuv", 20)) + " ",
+		"deep":    b64(b64(strings.Repeat("%0a+\\u0025abcdefghijklmnopqrs", 9))) + "%0a+\\n",
+	} {
+		body := []byte(strings.Repeat(unit, (1<<18)/len(unit)))
+		err := l.Body("", body, 2<<20, true)
+		s := search{List: l, left: effort(body)}
+		if s.find(body, 0); s.left < -4*len(body) {
+			t.Errorf("%s: %d bytes read past the limit", name, -s.left)
+		}
+		if name == "escapes" && !errors.Is(err, errTangled) {
+			t.Errorf("%s passes: %v", name, err)
+		}
+	}
+	// What is large and ordinary is not.
+	for _, body := range []string{strings.Repeat(`{"a":"b\n"},`, 20_000), wrap(b64(strings.Repeat("some code; ", 20_000))), url.QueryEscape(strings.Repeat("a b\n{c}", 20_000))} {
+		if err := l.Body("", []byte(body), 2<<20, false); err != nil {
+			t.Errorf("%.20q: %v", body, err)
+		}
+	}
+}
+
+func TestHolds(t *testing.T) {
+	l := list(t)
+	for text, want := range map[string]bool{"see zone-of-tests": true, b64("a SERVER-one.example"): true, "hello": false, "": false} {
+		if l.Holds(text) != want {
+			t.Errorf("%q: %v", text, !want)
 		}
 	}
 }

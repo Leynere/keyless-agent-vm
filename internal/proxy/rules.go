@@ -26,6 +26,8 @@ type Rule struct {
 	// Unchecked is for an agent's provider: its requests hold the conversation, and so all that the agent read. They pass as
 	// they come, without a check of their content.
 	Unchecked bool
+	// Plain lets the rule serve plain HTTP and other ports than 443 too: only where no login is added.
+	Plain bool
 	// LogPath writes the path of each request in the log: only where no login is in the URL.
 	LogPath bool
 }
@@ -59,10 +61,10 @@ func keepHeaders(r *http.Request, keep func(name string) bool) {
 	}
 }
 
-// WriteHost is the rule of an entry of network.write. Without open (any: true), only git's fetch writes there: the proxy
+// WriteHost is the rule of a host of network.write. Without open (any: true), only git's fetch writes there: the proxy
 // does not know every way the host takes a login, so nothing can be sent to somebody else's account on it.
-func WriteHost(open bool) *Rule {
-	return &Rule{Admit: func(r *http.Request) error {
+func WriteHost(host string, open bool) *Rule {
+	return &Rule{Services: []string{host}, Plain: true, Admit: func(r *http.Request) error {
 		keepHeaders(r, func(name string) bool {
 			return open && (slices.Contains(mcp, name) || strings.HasPrefix(name, "Mcp-Param-"))
 		})
@@ -73,7 +75,7 @@ func WriteHost(open bool) *Rule {
 			return nil
 		}
 		kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if err != nil || kind != "application/x-git-upload-pack-request" || !strings.HasSuffix(r.URL.Path, "/git-upload-pack") || r.URL.RawQuery != "" {
+		if err != nil || kind != "application/x-git-upload-pack-request" || !strings.HasSuffix(r.URL.EscapedPath(), "/git-upload-pack") || r.URL.RawQuery != "" {
 			return errors.New("only git's fetch writes to this host: its entry in network.write does not say any: true")
 		}
 		return nil
@@ -94,6 +96,8 @@ func check(r *http.Request) error {
 		return errors.New("a connection cannot become another one here, such as a WebSocket")
 	case !writes && (len(r.TransferEncoding) > 0 || r.Header.Get("Expect") != ""), len(r.Trailer) > 0:
 		return errors.New("a chunked read, Expect and trailers are not passed on")
+	case r.URL.Opaque != "" || !strings.HasPrefix(r.URL.Path, "/"):
+		return errors.New("the request names no path of its host")
 	case r.URL.User != nil:
 		return errors.New("a login in the URL is not passed on")
 	case len(r.RequestURI) > maxURL:
@@ -102,6 +106,17 @@ func check(r *http.Request) error {
 		return fmt.Errorf("the headers are over %d bytes in all", maxHeaders)
 	}
 	return nil
+}
+
+// dropHop removes the headers that are for this connection only: here, before a rule adds any, since a client can name in
+// Connection one that the rule is about to add.
+func dropHop(h http.Header) {
+	for _, v := range h["Connection"] {
+		for name := range strings.SplitSeq(v, ",") {
+			h.Del(textproto.TrimString(name))
+		}
+	}
+	h.Del("Connection")
 }
 
 func tokens(values []string, token string) bool {

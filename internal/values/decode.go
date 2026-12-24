@@ -31,6 +31,15 @@ func unpercent(b []byte) []byte {
 	return out
 }
 
+// unform decodes a form, where a space is a +. It only matters after a line break: a + is also a character of base64, and an
+// indented line of it would read wrong.
+func unform(b []byte) []byte {
+	if bytes.IndexByte(b, '+') < 0 || !bytes.Contains(b, []byte("%0")) {
+		return nil
+	}
+	return unpercent(bytes.ReplaceAll(b, []byte("+"), []byte(" ")))
+}
+
 // unescape decodes the escapes of JSON: \u0041, \/ and \n.
 func unescape(b []byte) []byte {
 	if bytes.IndexByte(b, '\\') < 0 {
@@ -86,13 +95,27 @@ func unwide(b []byte) []byte {
 	return bytes.ReplaceAll(b, []byte{0}, nil)
 }
 
+// latin reads as Latin-1 what is not UTF-8, for the values with an accent.
+func latin(b []byte) []byte {
+	if utf8.Valid(b) {
+		return nil
+	}
+	out := make([]byte, 0, len(b)+len(b)/8)
+	for _, c := range b {
+		out = utf8.AppendRune(out, rune(c))
+	}
+	return out
+}
+
 // unbase64 decodes every stretch of b that can be base64 and is long enough, from each of the four places where a group can
-// start: what comes just before, such as a path, reads like base64 too. A line can be cut anywhere, as in mail and PEM.
-func unbase64(b []byte, shortest int, each func([]byte) bool) bool {
-	run := make([]byte, 0, 256)
+// start: what comes just before, such as a path, reads like base64 too. A line can be cut anywhere and the next one indented,
+// as in PEM and YAML.
+func unbase64(b []byte, shortest int, each func([]byte) bool) {
+	run, cut := make([]byte, 0, 256), false
 	for i := 0; i <= len(b); i++ {
 		if i < len(b) {
 			c := b[i]
+			cut = c == '\r' || c == '\n' || cut && (c == ' ' || c == '\t')
 			switch {
 			case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '+', c == '/':
 				run = append(run, c)
@@ -103,7 +126,7 @@ func unbase64(b []byte, shortest int, each func([]byte) bool) bool {
 			case c == '_':
 				run = append(run, '/')
 				continue
-			case c == '\r', c == '\n':
+			case cut:
 				continue
 			}
 		}
@@ -116,11 +139,10 @@ func unbase64(b []byte, shortest int, each func([]byte) bool) bool {
 				plain := make([]byte, base64.RawStdEncoding.DecodedLen(len(group)))
 				n, _ := base64.RawStdEncoding.Decode(plain, group)
 				if each(plain[:n]) {
-					return true
+					return
 				}
 			}
 		}
 		run = run[:0]
 	}
-	return false
 }
