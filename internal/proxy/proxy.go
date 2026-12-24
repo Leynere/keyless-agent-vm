@@ -29,6 +29,7 @@ const TestHost = "self-test.keyless-agent-vm.invalid"
 const (
 	maxConns  = 500             // from the sandbox, open at one time
 	maxFlying = 250             // requests and tunnels at work, each with a connection to a server at most
+	maxAnswer = 64 << 10        // bytes of an answer's headers, which take many times that once read
 	bodyTime  = 5 * time.Minute // to receive a body that is held
 	halfTime  = 5 * time.Minute // without a byte, in a tunnel with one side done
 )
@@ -98,6 +99,7 @@ func New(c Config) (*Proxy, error) {
 			// No Proxy: the settings of my machine do not count here.
 			DialContext: p.dial, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, ForceAttemptHTTP2: true, DisableCompression: true,
 			TLSHandshakeTimeout: 15 * time.Second, IdleConnTimeout: 90 * time.Second, MaxIdleConns: 100, MaxIdleConnsPerHost: 10,
+			MaxResponseHeaderBytes: maxAnswer,
 		},
 		FlushInterval: -1, // each piece of an answer is passed on as it comes
 		ModifyResponse: func(r *http.Response) error {
@@ -221,7 +223,7 @@ func forSandbox(err error) error {
 	case errors.As(err, &cert):
 		return errors.New("the server's certificate is not valid")
 	}
-	return errors.New("the server was not found, cannot be reached or ended the connection")
+	return errors.New("the server was not found, cannot be reached, ended the connection or sent too many headers")
 }
 
 func refuse(w http.ResponseWriter, r *http.Request, status int, why error) {

@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -82,6 +83,12 @@ func newLab(t *testing.T, change func(*Config)) *lab {
 		l.got = append(l.got, r)
 		l.mu.Unlock()
 		w.Header().Set("Alt-Svc", `h3=":443"`)
+		if r.URL.Path == "/headers" {
+			lines, _ := strconv.Atoi(r.URL.RawQuery)
+			for i := range lines {
+				w.Header().Set(fmt.Sprintf("X-%d", i), strings.Repeat("a", 100))
+			}
+		}
 		if r.URL.Path == "/stream" {
 			for i := range 3 {
 				_, _ = fmt.Fprintf(w, "data: %d\n\n", i)
@@ -580,6 +587,18 @@ func TestBodiesAreBounded(t *testing.T) {
 	go b.give(8)
 	if err := b.take(t.Context(), 10); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestAnswerHeadersAreBounded(t *testing.T) {
+	l := newLab(t, nil)
+	for _, to := range []string{"http://example.com/headers", "https://example.com/headers"} { // HTTP/1.1 and HTTP/2
+		if status, body := l.send("GET", to+"?300", ""); status != 200 {
+			t.Errorf("%s, 300 headers: %d %s", to, status, body)
+		}
+		if status, body := l.send("GET", to+"?1000", ""); status != 502 || !strings.Contains(body, "too many headers") {
+			t.Errorf("%s, 1000 headers: %d %s", to, status, body)
+		}
 	}
 }
 
