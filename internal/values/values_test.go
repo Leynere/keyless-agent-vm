@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -310,8 +311,23 @@ func TestPacked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mime := "--b\r\nContent-Type: application/zip\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+	broken := func(s string, width int) string { // in lines of one length, as MIME and PEM do
+		var lines strings.Builder
+		for line := range slices.Chunk([]byte(s), width) {
+			lines.Write(append(line, '\n'))
+		}
+		return lines.String()
+	}
+	zip := "PK\x03\x04" + noise(200_000)
 	for name, body := range map[string]string{
-		"an archive": b64(archive), "in JSON": `{"blob":"` + b64(archive) + `"}`, "for a URL": `{"blob":"` + b64url(archive) + `"}`,
+		"a MIME part": mime + broken(b64(zip), 76) + "--b--\r\n", "a MIME part on one line": mime + b64(zip) + "\r\n--b--\r\n",
+		"a small MIME part": mime + b64(archive), "a MIME part that is no archive": mime + broken(b64(large), 76), "that, on one line": mime + b64(large),
+		"PEM": "-----BEGIN DATA-----\n" + broken(b64(large), 64) + "-----END DATA-----\n", "an archive in PEM": "-----BEGIN DATA-----\n" + broken(b64(archive), 64) + "-----END DATA-----\n",
+		"begin-base64": "begin-base64 644 a.zip\n" + broken(b64(zip), 60) + "====\n", "after a word": "data\n" + b64(archive), "after a word, a large binary file": "data\n" + broken(b64(large), 76),
+		"after a long line": "data\n" + strings.Repeat("Name", 25) + "\n" + broken(b64(large), 76), "after names, on lines": digests(b64url, 5) + broken(b64(large), 76),
+		"after a text": "data\n" + broken(b64(strings.Repeat("some code", 1000)), 76) + "data\n" + broken(b64(large), 76),
+		"an archive":   b64(archive), "in JSON": `{"blob":"` + b64(archive) + `"}`, "for a URL": `{"blob":"` + b64url(archive) + `"}`,
 		"in a form": "blob=" + url.QueryEscape(b64(archive)), "in a data URL": "src=data:application/zip;base64," + b64("PK\x03\x04"+noise(40)),
 		"a PDF": b64("%PDF-1.7\n" + noise(40)), "a large binary file": `{"a":"` + b64(large) + `"}`, "on several lines": folded(b64(large)), "on several lines, in JSON": string(quoted),
 		"after names on lines": digests(b64url, 5) + `"` + b64(large) + `"`,
@@ -331,10 +347,19 @@ func TestPacked(t *testing.T) {
 			t.Errorf("%s, with a value next to it: %v", name, err)
 		}
 	}
+	var directories strings.Builder
+	for i := range 200 {
+		directories.WriteString("src/main/java/com/example/Project/" + strings.Repeat("Module", 4+i%7) + "\n")
+	}
 	for name, body := range map[string]string{
 		"a signature": b64(noise(512)), "a certificate": "-----BEGIN CERTIFICATE-----\n" + folded(b64(noise(1500))) + "\n-----END CERTIFICATE-----\n", "an icon": b64("\x89PNG" + noise(2000)),
 		"a large text": b64(strings.Repeat("some code; \u00e9 ", 1000)), "digests in hex": digests(func(s string) string { return fmt.Sprintf("%x", s) }, 32),
-		"names, one on each line": digests(b64url, 15),
+		"names, one on each line": digests(b64url, 15), "digests in hex, after a word": "Hashes\n" + digests(func(s string) string { return fmt.Sprintf("%x", s) }, 32),
+		"a long name in the middle": digests(b64url, 15) + strings.Repeat("Name", 25) + "\n" + digests(b64url, 15), "a signature in a MIME part": mime + broken(b64(noise(512)), 76),
+		"a large text in a MIME part": mime + broken(b64(strings.Repeat("some code; \u00e9 ", 1000)), 76) + "--b--\r\n",
+		// No = at its end, and a last line as long as the others: the next one reads as more of it. Its lines cut the \u00e9 too.
+		"a large text in full lines": mime + broken(b64(strings.Repeat("x\u00e9", 19*100)), 76) + "--b--\r\n",
+		"directories":                "src\n" + directories.String(),
 	} {
 		if err := l.Body("", []byte(body), 1<<20, false); err != nil {
 			t.Errorf("%s: %v", name, err)

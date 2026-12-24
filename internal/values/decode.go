@@ -164,57 +164,104 @@ func latin(b []byte) []byte {
 
 // unbase64 decodes every stretch of b that can be base64 and is long enough, from each of the four places where a group can
 // start: what comes just before, such as a path, reads like base64 too. A line can be cut anywhere and the next one indented,
-// as in PEM and YAML. It also says of each whether it is a file that cannot be read, from the stretch's own start.
+// as in PEM and YAML. It also says of each stretch, the first time, whether it holds a file that cannot be read.
 func unbase64(b []byte, shortest int, each func(plain []byte, packed bool) bool) {
-	run, cut, line := make([]byte, 0, 256), false, 0 // line is the length of the stretch's first one
+	run, lines, cut := make([]byte, 0, 256), make([]int, 0, 16), false // lines is where each one starts in the stretch
 	for i := 0; i <= len(b); i++ {
 		if i < len(b) {
-			c := b[i]
+			c, first := b[i], cut || len(run) == 0
 			cut = c == '\r' || c == '\n' || cut && (c == ' ' || c == '\t')
 			switch {
 			case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '+', c == '/':
-				run = append(run, c)
-				continue
 			case c == '-':
-				run = append(run, '+')
-				continue
+				c = '+'
 			case c == '_':
-				run = append(run, '/')
-				continue
+				c = '/'
 			case cut:
-				if line == 0 {
-					line = len(run)
+				continue
+			default:
+				c = 0
+			}
+			if c != 0 {
+				if first {
+					lines = append(lines, len(run))
 				}
+				run = append(run, c)
 				continue
 			}
 		}
 		if len(run) >= shortest {
 			for from := range 4 {
-				group := run[from:]
-				if len(group)%4 == 1 {
-					group = group[:len(group)-1]
-				}
-				plain := make([]byte, base64.RawStdEncoding.DecodedLen(len(group)))
-				n, _ := base64.RawStdEncoding.Decode(plain, group)
-				if each(plain[:n], from == 0 && packed(run, line, plain[:n])) {
+				if each(ungroup(run[from:]), from == 0 && packed(run, lines)) {
 					return
 				}
 			}
 		}
-		run, line = run[:0], 0
+		run, lines = run[:0], lines[:0]
 	}
+}
+
+// ungroup decodes base64 with no padding, up to its last whole byte.
+func ungroup(run []byte) []byte {
+	plain := make([]byte, base64.RawStdEncoding.DecodedLen(len(run)))
+	n, _ := base64.RawStdEncoding.Decode(plain, run)
+	return plain[:n]
 }
 
 // archives are how compressed files start.
 var archives = []string{"\x1f\x8b\x08", "PK\x03\x04", "BZh9", "\xfd7zXZ\x00", "\x28\xb5\x2f\xfd", "7z\xbc\xaf\x27\x1c", "%PDF-"}
 
-// packed says whether a stretch of base64 is a file that is not text: an archive, or anything else from a size that keys,
-// signatures and icons do not reach. A list of words or of hex numbers, one on each line, is not base64.
-func packed(run []byte, line int, plain []byte) bool {
+// packed says whether a stretch of base64 holds a file that is not text: an archive, or anything else from a size that keys,
+// signatures and icons do not reach. The file can start at any line: what comes before it, such as the last word of a MIME
+// header or of PEM's first line, reads like base64 too. A list of words or of hex numbers, one on each line, is not base64.
+func packed(run []byte, lines []int) bool {
 	const large, wrapped = 4 << 10, 60 // PEM cuts its lines at 64 characters, MIME at 76
-	if slices.ContainsFunc(archives, func(start string) bool { return bytes.HasPrefix(plain, []byte(start)) }) {
-		return true
+	for _, at := range lines {
+		start := ungroup(run[at:min(at+8, len(run))]) // as long as the longest of archives
+		if slices.ContainsFunc(archives, func(archive string) bool { return bytes.HasPrefix(start, []byte(archive)) }) {
+			return true
+		}
 	}
-	return len(plain) >= large && (line == 0 || line >= wrapped) && !utf8.Valid(plain) &&
-		bytes.ContainsAny(run, "GHIJKLMNOPQRSTUVWXYZ") && bytes.ContainsAny(run, "ghijklmnopqrstuvwxyz")
+	end := func(line int) int { // of a line, in the stretch
+		if line+1 < len(lines) {
+			return lines[line+1]
+		}
+		return len(run)
+	}
+	for i := 0; i < len(lines); {
+		width, last := end(i)-lines[i], i // a file's lines are as long as its first one, but the last
+		for last+1 < len(lines) && end(last+1)-lines[last+1] == width {
+			last++
+		}
+		whole := run[lines[i]:end(last)]
+		size := len(whole)
+		if last+1 < len(lines) {
+			if rest := end(last+1) - lines[last+1]; rest < width {
+				size += rest
+			}
+		}
+		if i == 0 { // nothing comes before: all of it is judged, however its lines are cut
+			whole, size = run, len(run)
+		}
+		if width >= wrapped && base64.RawStdEncoding.DecodedLen(size) >= large && !hexLike(whole) && !legible(ungroup(whole)) {
+			return true
+		}
+		i = last + 1
+	}
+	return false
+}
+
+// hexLike says whether a stretch misses the letters after F, in one case at least.
+func hexLike(run []byte) bool {
+	return !bytes.ContainsAny(run, "GHIJKLMNOPQRSTUVWXYZ") || !bytes.ContainsAny(run, "ghijklmnopqrstuvwxyz")
+}
+
+// legible says whether b is UTF-8, its last character cut or not.
+func legible(b []byte) bool {
+	for cut := range min(utf8.UTFMax, len(b)+1) {
+		if utf8.Valid(b[:len(b)-cut]) {
+			return true
+		}
+	}
+	return false
 }
