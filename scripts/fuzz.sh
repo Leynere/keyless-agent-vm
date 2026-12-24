@@ -6,7 +6,8 @@ count=0
 for package in $(go list ./...); do
   while read -r target; do
     echo "== $package $target ($time)"
-    if ! go test "$package" -run '^$' -fuzz "^$target\$" -fuzztime "$time"; then
+    # Go spends up to 60s making each new input smaller, by default: the whole run would go there, testing nothing new.
+    if ! go test "$package" -run '^$' -fuzz "^$target\$" -fuzztime "$time" -fuzzminimizetime 1x; then
       # Go only names the file of the input that failed, and a runner is thrown away: its content goes in the log.
       folder="$(go list -f '{{.Dir}}' "$package")/testdata/fuzz/$target"
       if [ -d "$folder" ]; then
