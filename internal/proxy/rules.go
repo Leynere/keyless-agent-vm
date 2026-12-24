@@ -1,0 +1,116 @@
+package proxy
+
+import (
+	"errors"
+	"fmt"
+	"mime"
+	"net/http"
+	"net/textproto"
+	"slices"
+	"strings"
+)
+
+const (
+	maxURL     = 4 << 10 // bytes: signed download links take 1 to 2 KB
+	maxHeaders = 8 << 10 // bytes of names and values: a registry's token takes 2 to 3 KB
+)
+
+// Rule is what the proxy does with the requests for one host. A host without a rule can only be read.
+type Rule struct {
+	// Admit refuses a request, or makes it one that the sandbox may send: on a host that takes a login, it removes every one
+	// the request carries and adds the sandbox's own.
+	Admit func(*http.Request) error
+	// Services are the names a forbidden value can have next to it in the list, for which it is not looked for here. None for
+	// a service where something can become public.
+	Services []string
+	// Unchecked is for an agent's provider: its requests hold the conversation, and so all that the agent read. They pass as
+	// they come, without a check of their content.
+	Unchecked bool
+	// LogPath writes the path of each request in the log: only where no login is in the URL.
+	LogPath bool
+}
+
+// admitRead is the rule of the internet at large: read, and nothing that could make of a read a two-way channel.
+func admitRead(r *http.Request) error {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return errors.New("only GET and HEAD pass here: this host is not one this sandbox can write to (network.write)")
+	}
+	if r.ContentLength != 0 {
+		return errors.New("a read has no body")
+	}
+	return nil
+}
+
+// admitted are the headers that pass on a host of network.write: git's, and none that can hold a login.
+var admitted = []string{
+	"Accept", "Accept-Encoding", "Accept-Language", "Cache-Control", "Content-Encoding", "Content-Length", "Content-Type", "Git-Protocol",
+	"If-Modified-Since", "If-None-Match", "If-Range", "Pragma", "Range", "User-Agent",
+}
+
+// mcp are the ones of the Model Context Protocol, for an entry with any: true. The last two and DELETE are for servers on
+// the revisions of 2025, which keep sessions.
+var mcp = []string{"Mcp-Protocol-Version", "Mcp-Method", "Mcp-Name", "Mcp-Session-Id", "Last-Event-Id"}
+
+func keepHeaders(r *http.Request, keep func(name string) bool) {
+	for name := range r.Header {
+		if !slices.Contains(admitted, name) && !keep(name) {
+			r.Header.Del(name)
+		}
+	}
+}
+
+// WriteHost is the rule of an entry of network.write. Without open (any: true), only git's fetch writes there: the proxy
+// does not know every way the host takes a login, so nothing can be sent to somebody else's account on it.
+func WriteHost(open bool) *Rule {
+	return &Rule{Admit: func(r *http.Request) error {
+		keepHeaders(r, func(name string) bool {
+			return open && (slices.Contains(mcp, name) || strings.HasPrefix(name, "Mcp-Param-"))
+		})
+		switch {
+		case r.Method != http.MethodPost && (r.Method != http.MethodDelete || !open):
+			return admitRead(r)
+		case open:
+			return nil
+		}
+		kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || kind != "application/x-git-upload-pack-request" || !strings.HasSuffix(r.URL.Path, "/git-upload-pack") || r.URL.RawQuery != "" {
+			return errors.New("only git's fetch writes to this host: its entry in network.write does not say any: true")
+		}
+		return nil
+	}}
+}
+
+// check refuses what no rule lets through, on any host.
+func check(r *http.Request) error {
+	size := 0
+	for name, values := range r.Header {
+		for _, v := range values {
+			size += len(name) + len(v)
+		}
+	}
+	writes := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch
+	switch {
+	case r.Method == http.MethodConnect, r.Header.Get("Upgrade") != "", tokens(r.Header["Connection"], "upgrade"):
+		return errors.New("a connection cannot become another one here, such as a WebSocket")
+	case !writes && (len(r.TransferEncoding) > 0 || r.Header.Get("Expect") != ""), len(r.Trailer) > 0:
+		return errors.New("a chunked read, Expect and trailers are not passed on")
+	case r.URL.User != nil:
+		return errors.New("a login in the URL is not passed on")
+	case len(r.RequestURI) > maxURL:
+		return fmt.Errorf("the URL is over %d bytes", maxURL)
+	case size > maxHeaders:
+		return fmt.Errorf("the headers are over %d bytes in all", maxHeaders)
+	}
+	return nil
+}
+
+func tokens(values []string, token string) bool {
+	for _, v := range values {
+		for part := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(textproto.TrimString(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}

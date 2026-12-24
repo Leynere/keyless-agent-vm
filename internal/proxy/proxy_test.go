@@ -1,0 +1,594 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Leynere/keyless-agent-vm/internal/values"
+)
+
+const (
+	password = "a-password-of-the-tests-only-0123456789"
+	value    = "zone-of-tests"
+)
+
+// lab is a proxy, a sandbox's client and the internet it reaches: one server that answers for every name.
+type lab struct {
+	*Proxy
+	t      *testing.T
+	addr   string
+	roots  *x509.CertPool // what the sandbox trusts
+	client *http.Client
+	log    *safe
+	stops  chan *values.Found
+
+	mu  sync.Mutex
+	got []*http.Request // what the servers received, bodies read
+}
+
+// safe is a buffer for the log, which several requests write.
+type safe struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *safe) Write(b []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(b)
+}
+
+func (s *safe) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func (l *lab) received() []*http.Request {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	got := l.got
+	l.got = nil
+	return got
+}
+
+func newLab(t *testing.T, change func(*Config)) *lab {
+	t.Helper()
+	l := &lab{t: t, log: &safe{}, stops: make(chan *values.Found, 10)}
+	server := func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		l.mu.Lock()
+		l.got = append(l.got, r)
+		l.mu.Unlock()
+		w.Header().Set("Alt-Svc", `h3=":443"`)
+		if r.URL.Path == "/stream" {
+			for i := range 3 {
+				_, _ = fmt.Fprintf(w, "data: %d\n\n", i)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}
+			return
+		}
+		_, _ = fmt.Fprintf(w, "%s %s", r.Method, r.Host) //nolint:gosec // a test server that says what it was asked
+	}
+	plain := httptest.NewServer(http.HandlerFunc(server))
+	secure := httptest.NewUnstartedServer(http.HandlerFunc(server))
+	secure.EnableHTTP2 = true
+	secure.StartTLS()
+	t.Cleanup(plain.Close)
+	t.Cleanup(secure.Close)
+
+	list, err := values.Parse(strings.NewReader(value + "\tdns\nhome.example.com\thome.example.com\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, key, err := NewAuthority("dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority, err := LoadAuthority(cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := fake{"example.com.": {public}, "write.example.com.": {public}, "mcp.example.com.": {public}, "api.example.com.": {public}, "model.example.com.": {public},
+		"home.example.com.": {public}, "inside.example.com.": {v4(127, 0, 0, 1)}, "self.example.com.": {public}}
+	c := Config{
+		Password: password, Authority: authority, Side: func() Side { return side }, Resolver: all, Values: list, MaxBody: 10_000,
+		Log: slog.New(slog.NewJSONHandler(l.log, nil)), OnStop: func(f *values.Found) { l.stops <- f },
+		Rules: map[string]*Rule{
+			"write.example.com": WriteHost(false), "mcp.example.com": WriteHost(true),
+			"api.example.com": {Services: []string{"dns"}, LogPath: true, Admit: func(r *http.Request) error {
+				r.Header.Del("Cookie")
+				r.Header.Set("Authorization", "Bearer sandbox")
+				return nil
+			}},
+			"model.example.com": {Unchecked: true, Admit: func(r *http.Request) error { r.Header.Set("X-Api-Key", "sandbox"); return nil }},
+		},
+	}
+	if change != nil {
+		change(&c)
+	}
+	if l.Proxy, err = New(c); err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(secure.Certificate())
+	l.trust(pool)
+	l.forward.Transport.(*http.Transport).TLSClientConfig.ServerName = "example.com" // the test server's certificate
+	l.connect = func(ctx context.Context, to netip.AddrPort) (net.Conn, error) {
+		if to.Addr() != public {
+			t.Errorf("the proxy connects to %s", to)
+			return nil, errors.New("the test reached for another address")
+		}
+		where := secure.Listener.Addr().String()
+		if to.Port() == 80 {
+			where = plain.Listener.Addr().String()
+		}
+		return new(net.Dialer).DialContext(ctx, "tcp", where)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go l.Serve(listener) //nolint:errcheck // it ends with Close
+	t.Cleanup(func() { _ = l.Close() })
+	l.addr = listener.Addr().String()
+	l.roots = x509.NewCertPool()
+	l.roots.AppendCertsFromPEM(cert)
+	l.client = l.clientOf(password, true)
+	return l
+}
+
+func (l *lab) clientOf(password string, http2 bool) *http.Client {
+	at := &url.URL{Scheme: "http", Host: l.addr, User: url.UserPassword("sandbox", password)}
+	transport := &http.Transport{Proxy: http.ProxyURL(at), TLSClientConfig: &tls.Config{RootCAs: l.roots}, ForceAttemptHTTP2: http2, DisableCompression: true}
+	l.t.Cleanup(transport.CloseIdleConnections)
+	return &http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// send gives the status and the body of an answer; 0 when there was none.
+func (l *lab) send(method, to, body string, headers ...string) (int, string) {
+	l.t.Helper()
+	var b io.Reader
+	if body != "" {
+		b = strings.NewReader(body)
+	}
+	r, err := http.NewRequestWithContext(l.t.Context(), method, to, b)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	for pair := range slices.Chunk(headers, 2) {
+		r.Header.Add(pair[0], pair[1])
+	}
+	answer, err := l.client.Do(r)
+	if err != nil {
+		return 0, err.Error()
+	}
+	defer answer.Body.Close() //nolint:errcheck // only read
+	text, _ := io.ReadAll(answer.Body)
+	if answer.Header.Get("Alt-Svc") != "" {
+		l.t.Error("Alt-Svc reached the sandbox")
+	}
+	return answer.StatusCode, string(text)
+}
+
+func TestReads(t *testing.T) {
+	l := newLab(t, nil)
+	for _, http2 := range []bool{true, false} {
+		l.client = l.clientOf(password, http2)
+		for _, scheme := range []string{"http", "https"} {
+			status, body := l.send("GET", scheme+"://example.com/a?b=%2Fc;d", "", "Authorization", "Bearer x", "Accept-Encoding", "br", "Range", "bytes=0-3")
+			if status != 200 || body != "GET example.com" {
+				t.Errorf("%s: %d %s", scheme, status, body)
+			}
+			got := l.received()
+			if len(got) != 1 {
+				t.Fatalf("%s: %d requests", scheme, len(got))
+			}
+			r := got[0]
+			if r.RequestURI != "/a?b=%2Fc;d" || r.Header.Get("Range") == "" || r.Header.Get("Accept-Encoding") != "br" || r.Header.Get("Authorization") != "Bearer x" {
+				t.Errorf("%s: changed on its way: %s %v", scheme, r.RequestURI, r.Header)
+			}
+			for name := range r.Header {
+				if strings.HasPrefix(name, "Proxy-") || strings.HasPrefix(name, "X-Forwarded") {
+					t.Errorf("%s: %s reached the server", scheme, name)
+				}
+			}
+		}
+	}
+	if status, _ := l.send("HEAD", "https://example.com/", ""); status != 200 {
+		t.Errorf("HEAD: %d", status)
+	}
+}
+
+func TestReadsRefused(t *testing.T) {
+	l := newLab(t, nil)
+	for name, c := range map[string][]string{
+		"POST":            {"POST", "https://example.com/", "x"},
+		"an empty POST":   {"POST", "https://example.com/", ""},
+		"PUT, plain HTTP": {"PUT", "http://example.com/", "x"},
+		"OPTIONS":         {"OPTIONS", "https://example.com/", ""},
+		"a GET with body": {"GET", "https://example.com/", "x"},
+		"a WebSocket":     {"GET", "https://example.com/", "", "Connection", "Upgrade", "Upgrade", "websocket"},
+		"Expect":          {"GET", "http://example.com/", "", "Expect", "100-continue"},
+		"a long URL":      {"GET", "https://example.com/" + strings.Repeat("a", maxURL), ""},
+		"large headers":   {"GET", "https://example.com/", "", "X-A", strings.Repeat("a", 5000), "X-B", strings.Repeat("b", 5000)},
+		"a low port":      {"GET", "http://example.com:25/", ""},
+	} {
+		if name == "a WebSocket" {
+			l.client = l.clientOf(password, false)
+		}
+		if status, body := l.send(c[0], c[1], c[2], c[3:]...); status != 403 {
+			t.Errorf("%s: %d %s", name, status, body)
+		}
+	}
+	for name, to := range map[string]string{
+		"my machine": "http://127.0.0.1/", "my machine, named": "https://inside.example.com/", "in IPv6": "https://[::1]/", "as a number": "http://2130706433/",
+		"mapped": "http://[::ffff:127.0.0.1]/", "a local name": "http://router/", "no such name": "https://nowhere.example.com/", "every address": "http://0.0.0.0/",
+	} {
+		if status, body := l.send("GET", to, ""); status == 200 || status == 0 && !strings.Contains(body, "Bad") {
+			t.Errorf("%s: %d %s", name, status, body)
+		}
+	}
+	if got := l.received(); len(got) > 0 {
+		t.Errorf("%d requests left all the same, the first %s %s", len(got), got[0].Method, got[0].RequestURI)
+	}
+	if l.stopped {
+		t.Error("the sandbox is stopped with no value found")
+	}
+}
+
+func TestWriteHosts(t *testing.T) {
+	l := newLab(t, nil)
+	git := []string{"Content-Type", "application/x-git-upload-pack-request", "Git-Protocol", "version=2", "Mcp-Session-Id", "attacker", "Private-Token", "attacker", "Cookie", "a=b", "Authorization", "Basic x"}
+	for name, c := range map[string]struct {
+		args []string
+		ok   bool
+	}{
+		"git's fetch":               {append([]string{"POST", "https://write.example.com/a/b.git/git-upload-pack", "0032want"}, git...), true},
+		"a read":                    {[]string{"GET", "https://write.example.com/x", "", "Private-Token", "attacker"}, true},
+		"git's push":                {append([]string{"POST", "https://write.example.com/a/b.git/git-receive-pack", "0032want"}, git...), false},
+		"a fetch with a query":      {append([]string{"POST", "https://write.example.com/a/b.git/git-upload-pack?private_token=x", "0032want"}, git...), false},
+		"another type":              {[]string{"POST", "https://write.example.com/git-upload-pack", "x", "Content-Type", "text/plain"}, false},
+		"DELETE":                    {[]string{"DELETE", "https://write.example.com/x", ""}, false},
+		"PUT where any is open":     {[]string{"PUT", "https://mcp.example.com/x", "x"}, false},
+		"MCP's POST":                {[]string{"POST", "https://mcp.example.com/mcp", `{"a":1}`, "Mcp-Session-Id", "1", "Mcp-Param-X", "2", "X-Other", "3"}, true},
+		"MCP's DELETE":              {[]string{"DELETE", "https://mcp.example.com/mcp", "", "Mcp-Session-Id", "1"}, true},
+		"a body that is not text":   {[]string{"POST", "https://mcp.example.com/mcp", "\x89PNG\x00"}, false},
+		"a body over the limit":     {[]string{"POST", "https://mcp.example.com/mcp", strings.Repeat("a", 10_001)}, false},
+		"a write in plain HTTP too": {append([]string{"POST", "http://write.example.com/a.git/git-upload-pack", "0032want"}, git...), true},
+	} {
+		status, body := l.send(c.args[0], c.args[1], c.args[2], c.args[3:]...)
+		got := l.received()
+		if (status == 200) != c.ok || (len(got) == 1) != c.ok || !c.ok && status != 403 {
+			t.Errorf("%s: %d %s, %d received", name, status, body, len(got))
+			continue
+		}
+		if !c.ok {
+			continue
+		}
+		if sent, _ := io.ReadAll(got[0].Body); string(sent) != c.args[2] {
+			t.Errorf("%s: the body became %q", name, sent)
+		}
+		for _, h := range []string{"Private-Token", "Cookie", "Authorization", "X-Other", "Mcp-Session-Id"} {
+			if got[0].Header.Get(h) != "" && (h != "Mcp-Session-Id" || strings.HasPrefix(name, "git")) {
+				t.Errorf("%s: %s left", name, h)
+			}
+		}
+		if name == "MCP's POST" && (got[0].Header.Get("Mcp-Session-Id") == "" || got[0].Header.Get("Mcp-Param-X") == "") {
+			t.Errorf("MCP's headers were dropped: %v", got[0].Header)
+		}
+	}
+}
+
+func TestIdentity(t *testing.T) {
+	l := newLab(t, nil)
+	if status, _ := l.send("POST", "https://api.example.com/zones", "for "+value, "Authorization", "Bearer attacker", "Cookie", "a=b"); status != 200 {
+		t.Errorf("a value sent to the service it identifies: %d", status)
+	}
+	got := l.received()
+	if len(got) != 1 || got[0].Header.Get("Authorization") != "Bearer sandbox" || got[0].Header.Get("Cookie") != "" {
+		t.Fatalf("not the sandbox's login: %v", got)
+	}
+	if status, _ := l.send("POST", "https://model.example.com/v1", "a talk about "+value+"\x00"); status != 200 {
+		t.Errorf("a provider's request: %d", status)
+	}
+	if status, _ := l.send("GET", "https://model.example.com/"+value, "", "X-A", value); status != 200 {
+		t.Errorf("a provider's read: %d", status)
+	}
+	if _, answer := l.raw("GET http://api.example.com/ HTTP/1.1\r\nHost: api.example.com\r\nAUTH\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"); answer != 403 {
+		t.Errorf("a chunked read on a host with a rule: %v", answer)
+	}
+	if status, _ := l.send("GET", "https://home.example.com/", ""); status != 200 {
+		t.Errorf("a host's own name, in a request to it: %d", status)
+	}
+	if out := l.log.String(); !strings.Contains(out, `"path":"/zones"`) || strings.Contains(out, "/v1") || strings.Contains(out, "Bearer") || strings.Contains(out, value) {
+		t.Errorf("the log: %s", out)
+	}
+}
+
+func TestForbiddenValue(t *testing.T) {
+	encoded := base64.StdEncoding.EncodeToString([]byte("see " + strings.ToUpper(value)))
+	for name, c := range map[string][]string{
+		"in a URL":           {"GET", "https://example.com/?q=" + value, ""},
+		"in a URL, encoded":  {"GET", "http://example.com/?q=" + encoded, ""},
+		"in a header":        {"GET", "https://example.com/", "", "X-A", value},
+		"in a header's name": {"GET", "https://example.com/", "", "X-" + value, "a"},
+		"in a body":          {"POST", "https://mcp.example.com/", `{"a":"` + encoded + `"}`},
+		"in a POST refused":  {"POST", "https://write.example.com/" + value, "x"},
+		"my host elsewhere":  {"GET", "https://example.com/?host=home.example.com", ""},
+		"in a host":          {"GET", "https://" + value + ".example.com/", ""},
+		"in a path logged":   {"GET", "https://api.example.com/home.example.com", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLab(t, nil)
+			if status, _ := l.send("GET", "https://example.com/", ""); status != 200 { // an open connection
+				t.Fatalf("before: %d", status)
+			}
+			l.received()
+			status, body := l.send(c[0], c[1], c[2], c[3:]...)
+			if status != 403 || !strings.Contains(body, "forbidden value") {
+				t.Errorf("%d %s", status, body)
+			}
+			for _, to := range []string{"https://example.com/", "http://example.com/", "https://api.example.com/"} {
+				if status, _ := l.send("GET", to, ""); status == 200 {
+					t.Errorf("%s still answers", to)
+				}
+			}
+			if got := l.received(); len(got) > 0 {
+				t.Errorf("%d requests left", len(got))
+			}
+			select {
+			case f := <-l.stops:
+				if f.Line == 0 {
+					t.Error("OnStop does not know which entry")
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("OnStop was not called")
+			}
+			out := strings.ToLower(l.log.String())
+			if !strings.Contains(out, `"list_line"`) || strings.Contains(out, value) || strings.Contains(out, "/home.") || strings.Contains(body, value) {
+				t.Errorf("the log: %s", out)
+			}
+			l.Resume()
+			if status, _ := l.send("GET", "https://example.com/", ""); status != 200 {
+				t.Errorf("after resume: %d", status)
+			}
+		})
+	}
+	l := newLab(t, func(c *Config) { c.Stopped = true })
+	if status, _ := l.send("GET", "http://example.com/", ""); status != 403 {
+		t.Errorf("a proxy started closed answers %d", status)
+	}
+}
+
+// raw opens a connection to the proxy and sends bytes as they are. It gives the answer's status, 0 when there is none.
+func (l *lab) raw(text string) (net.Conn, int) {
+	l.t.Helper()
+	c, err := net.Dial("tcp", l.addr)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	l.t.Cleanup(func() { shut(c) })
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	auth := "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("sandbox:"+password)) + "\r\n"
+	if _, err := io.WriteString(c, strings.ReplaceAll(text, "AUTH\r\n", auth)); err != nil {
+		l.t.Fatal(err)
+	}
+	answer, err := http.ReadResponse(bufio.NewReader(c), nil) //nolint:bodyclose // the connection goes on, closed above
+	if err != nil {
+		return c, 0
+	}
+	return c, answer.StatusCode
+}
+
+func TestOnlyItsSandbox(t *testing.T) {
+	l := newLab(t, nil)
+	l.client = l.clientOf("another", true)
+	for _, to := range []string{"http://example.com/", "https://example.com/", "http://" + TestHost + "/"} {
+		if status, body := l.send("GET", to, ""); status != 407 && !strings.Contains(body, "Proxy Authentication Required") {
+			t.Errorf("%s: %d %s", to, status, body)
+		}
+	}
+	for _, text := range []string{"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n", "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"} {
+		if _, answer := l.raw(text); answer != 407 {
+			t.Errorf("without a password: %v", answer)
+		}
+	}
+	if _, answer := l.raw("GET / HTTP/1.1\r\nHost: example.com\r\nAUTH\r\n\r\n"); answer != 400 {
+		t.Errorf("not a proxy's request: %v", answer)
+	}
+	if got := l.received(); len(got) > 0 {
+		t.Errorf("%d requests left", len(got))
+	}
+}
+
+func TestTunnelKeepsItsHost(t *testing.T) {
+	l := newLab(t, nil)
+	open := func(name string) (*tls.Conn, error) {
+		c, answer := l.raw("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nAUTH\r\n\r\n")
+		if answer != 200 {
+			t.Fatalf("no tunnel: %v", answer)
+		}
+		s := tls.Client(c, &tls.Config{ServerName: name, InsecureSkipVerify: name != "example.com", NextProtos: []string{"http/1.1"}}) //nolint:gosec // the refusal is the proxy's
+		if name == "example.com" {
+			s = tls.Client(c, &tls.Config{ServerName: name, RootCAs: l.roots, NextProtos: []string{"http/1.1"}})
+		}
+		return s, s.Handshake()
+	}
+	for _, name := range []string{"api.example.com", ""} {
+		if _, err := open(name); err == nil {
+			t.Errorf("the TLS name %q is accepted in a tunnel to example.com", name)
+		}
+	}
+	for request, want := range map[string]int{
+		"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n":                                                             200,
+		"GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n":                                                         421,
+		"GET https://api.example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n":                                      421,
+		"GET / HTTP/1.1\r\nHost: example.com:8443\r\n\r\n":                                                        421,
+		"GET / HTTP/1.1\r\nHost: example.com\r\nHost: api.example.com\r\n\r\n":                                    400,
+		"CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n":                               421,
+		"GET / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n":                      403,
+		"GET / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n": 403,
+	} {
+		s, err := open("example.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(s, request); err != nil {
+			t.Fatal(err)
+		}
+		answer, err := http.ReadResponse(bufio.NewReader(s), nil) //nolint:bodyclose // the connection is closed by raw
+		if err != nil || answer.StatusCode != want {
+			t.Errorf("%q: %v, %v", request, answer, err)
+		}
+	}
+}
+
+func TestStream(t *testing.T) {
+	l := newLab(t, nil)
+	r, _ := http.NewRequestWithContext(t.Context(), "GET", "https://example.com/stream", nil)
+	answer, err := l.client.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer answer.Body.Close() //nolint:errcheck // only read
+	// The server waits after its first event: it only comes if nothing holds it.
+	b := make([]byte, 100)
+	n, err := answer.Body.Read(b)
+	if err != nil || string(b[:n]) != "data: 0\n\n" {
+		t.Fatalf("%q, %v", b[:n], err)
+	}
+	if status, _ := l.send("GET", "https://example.com/?q="+value, ""); status != 403 {
+		t.Fatalf("not stopped: %d", status)
+	}
+	if rest, err := io.ReadAll(answer.Body); err == nil {
+		t.Errorf("the stream goes on after a stop: %q", rest)
+	}
+}
+
+func TestSelfTest(t *testing.T) {
+	l := newLab(t, nil)
+	if status, _ := l.send("GET", "https://"+TestHost+"/", "", "X-Self-Test", ""); status != 403 || l.Tested() {
+		t.Errorf("answered before it is expected: %d", status)
+	}
+	l.ExpectTest("made-for-this-test")
+	if status, _ := l.send("GET", "https://"+TestHost+"/", "", "X-Self-Test", "another"); status != 403 || l.Tested() {
+		t.Errorf("another value is accepted: %d", status)
+	}
+	if status, _ := l.send("GET", "https://"+TestHost+"/", "", "X-Self-Test", "made-for-this-test"); status != 204 || !l.Tested() {
+		t.Errorf("%d, %v", status, l.Tested())
+	}
+	if got := l.received(); len(got) > 0 {
+		t.Error("the self-test left")
+	}
+}
+
+func TestOpen(t *testing.T) {
+	l := newLab(t, func(c *Config) { c.Open = true })
+	l.connect = func(_ context.Context, to netip.AddrPort) (net.Conn, error) {
+		if to.Addr() != public || to.Port() != 22 && to.Port() != 80 {
+			return nil, errors.New("the test reached for another address")
+		}
+		a, b := net.Pipe()
+		go func() {
+			line, _ := bufio.NewReader(b).ReadString('\n')
+			if to.Port() == 80 {
+				_, _ = io.WriteString(b, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+				return
+			}
+			_, _ = io.WriteString(b, "echo "+line)
+		}()
+		return a, nil
+	}
+	c, answer := l.raw("CONNECT example.com:22 HTTP/1.1\r\nHost: example.com:22\r\nAUTH\r\n\r\n")
+	if answer != 200 {
+		t.Fatalf("no tunnel: %v", answer)
+	}
+	if _, err := io.WriteString(c, "SSH "+value+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := bufio.NewReader(c).ReadString('\n'); line != "echo SSH "+value+"\n" {
+		t.Errorf("%q, %v", line, err)
+	}
+	if status, body := l.send("POST", "http://example.com/", "x"); status != 200 {
+		t.Errorf("a POST: %d %s", status, body)
+	}
+	for _, host := range []string{"127.0.0.1:22", "inside.example.com:22", "[::1]:445", "router:80"} {
+		if _, answer := l.raw("CONNECT " + host + " HTTP/1.1\r\nHost: " + host + "\r\nAUTH\r\n\r\n"); answer == 200 {
+			t.Errorf("%s: %v", host, answer)
+		}
+	}
+	// The hosts with a rule keep it.
+	if status, _ := l.send("DELETE", "http://write.example.com/", ""); status != 403 {
+		t.Errorf("a write host: %d", status)
+	}
+	idle, _ := l.raw("CONNECT example.com:22 HTTP/1.1\r\nHost: example.com:22\r\nAUTH\r\n\r\n")
+	if status, _ := l.send("GET", "https://api.example.com/?q=home.example.com", ""); status != 403 {
+		t.Errorf("a value on a host with a rule: %d", status)
+	}
+	if b, err := io.ReadAll(idle); err != nil && !errors.Is(err, net.ErrClosed) && strings.Contains(err.Error(), "timeout") {
+		t.Errorf("a tunnel outlives a stop: %q, %v", b, err)
+	}
+}
+
+func TestServerCertificate(t *testing.T) {
+	l := newLab(t, nil)
+	l.trust(x509.NewCertPool())
+	if status, body := l.send("GET", "https://example.com/", ""); status != 502 {
+		t.Errorf("a server nobody vouches for: %d %s", status, body)
+	}
+}
+
+func TestAuthority(t *testing.T) {
+	cert, key, err := NewAuthority("dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(key) > 2560 {
+		t.Errorf("a key of %d bytes is too large for Windows' credential store", len(key))
+	}
+	a, err := LoadAuthority(cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(a.cert)
+	for _, host := range []string{"example.com", public.String(), public6.String()} {
+		c, err := a.certificate(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Leaf.Verify(x509.VerifyOptions{DNSName: host, Roots: pool}); err != nil {
+			t.Errorf("%s: %v", host, err)
+		}
+		if again, _ := a.certificate(host); again != c {
+			t.Errorf("%s: made twice", host)
+		}
+	}
+	other, _, _ := NewAuthority("other")
+	for _, pair := range [][2][]byte{{other, key}, {cert, nil}, {nil, key}} {
+		if _, err := LoadAuthority(pair[0], pair[1]); err == nil {
+			t.Error("a broken authority is accepted")
+		}
+	}
+}
