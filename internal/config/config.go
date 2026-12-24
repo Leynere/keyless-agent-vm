@@ -207,11 +207,12 @@ func ParseSettings(r io.Reader) (*Settings, error) {
 // fullPath refuses a path that is not a full one on this machine, and the forms of Windows that name a folder in another
 // way (\\?\C:\x, "x." and "x " for x) or on another machine (\\server\x).
 func fullPath(key, path string) error {
-	if !filepath.IsAbs(path) || strings.HasPrefix(filepath.VolumeName(path), `\\`) {
+	volume := filepath.VolumeName(path)
+	if !filepath.IsAbs(path) || strings.HasPrefix(volume, `\\`) {
 		return fmt.Errorf("%s: a full path on this machine is needed", key)
 	}
 	// On Windows, C:\x::$INDEX_ALLOCATION is C:\x, and \??\C:\x too.
-	if v := filepath.VolumeName(path); runtime.GOOS == "windows" && (len(v) != 2 || strings.ContainsAny(path[2:], `:?*"<>|`)) {
+	if runtime.GOOS == "windows" && (len(volume) != 2 || strings.ContainsAny(path[2:], `:?*"<>|`)) {
 		return fmt.Errorf("%s: a path written C:\\folder is needed, with no special character", key)
 	}
 	for part := range strings.SplitSeq(filepath.ToSlash(filepath.Clean(path)), "/") {
@@ -278,12 +279,12 @@ func parse(r io.Reader, name string) ([]byte, error) {
 
 var (
 	decimal = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
-	name    = regexp.MustCompile(`^[A-Za-z][A-Za-z-]{0,31}$`)
+	keyLike = regexp.MustCompile(`^[A-Za-z][A-Za-z-]{0,31}$`)
 )
 
 // keyName gives a key to show in an error, unless it does not look like one: it can be a secret pasted at the wrong place.
 func keyName(k string) string {
-	if name.MatchString(k) {
+	if keyLike.MatchString(k) {
 		return k
 	}
 	return "a key that does not look like a name"

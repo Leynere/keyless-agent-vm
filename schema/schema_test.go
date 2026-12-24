@@ -3,7 +3,6 @@ package schema
 import (
 	"encoding/json"
 	"io/fs"
-	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -89,7 +88,7 @@ func TestObjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for at := range maps.Keys(required) {
+	for at := range required {
 		if !seen[at] {
 			t.Errorf("%s: not found", at)
 		}

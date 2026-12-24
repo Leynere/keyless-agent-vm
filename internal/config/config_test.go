@@ -28,6 +28,17 @@ func change(t testing.TB, doc, from, to string) string {
 	return strings.Replace(doc, from, to, 1)
 }
 
+// wantRefused checks that a file was refused, with a message that holds says.
+func wantRefused(t *testing.T, err error, says string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("accepted")
+	}
+	if !strings.Contains(err.Error(), says) {
+		t.Errorf("the message does not say %q:\n%v", says, err)
+	}
+}
+
 func TestExampleSandbox(t *testing.T) {
 	s, err := ParseSandbox(strings.NewReader(example(t, "dev.yaml")), "dev")
 	if err != nil {
@@ -115,12 +126,7 @@ func TestSandboxRefused(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := ParseSandbox(strings.NewReader(change(t, doc, c.from, c.to)), "dev")
-			if err == nil {
-				t.Fatal("accepted")
-			}
-			if !strings.Contains(err.Error(), c.says) {
-				t.Errorf("the message does not say %q:\n%v", c.says, err)
-			}
+			wantRefused(t, err, c.says)
 		})
 	}
 }
@@ -238,12 +244,7 @@ func TestSettingsRefused(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := ParseSettings(strings.NewReader(change(t, doc, c.from, c.to)))
-			if err == nil {
-				t.Fatal("accepted")
-			}
-			if !strings.Contains(err.Error(), c.says) {
-				t.Errorf("the message does not say %q:\n%v", c.says, err)
-			}
+			wantRefused(t, err, c.says)
 		})
 	}
 }
