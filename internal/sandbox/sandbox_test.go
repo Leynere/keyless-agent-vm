@@ -607,9 +607,7 @@ func TestWorkAfterDestroyBegan(t *testing.T) {
 		t.Fatal("a token that is not revoked is forgotten")
 	}
 	checks, l.fail, l.archive = 0, "", nil
-	if err := l.Manager.Stop(ctx, "dev"); err != nil {
-		t.Fatal(err)
-	}
+	l.vms[filepath.Base(l.home(t))] = runtime.Stopped // by the CLI or by the runtime
 	if err := l.Destroy(ctx, "dev", false); err != nil || checks == 0 {
 		t.Errorf("deleted without a look: %v", err)
 	}
@@ -739,7 +737,7 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 	check("")
 	in(`cd "$HOME/work/pr"; mkdir testdata; git init -q --bare testdata/r.git; echo x > testdata/r.git/objects/keep; echo x > testdata/r.git/refs/keep; git add testdata; git commit -q -m fixture; git push -q origin HEAD:refs/heads/fixture 2>/dev/null; git fetch -q`)
 	check("")
-	in(`mkdir "$HOME/work/tree"; cd "$HOME/work/tree"; git clone -q --bare "$HOME/remote" .bare; echo "gitdir: ./.bare" > .git; git config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"; git fetch -q; git worktree add -q one moved 2>/dev/null; rm .git`)
+	in(`mkdir "$HOME/work/tree"; cd "$HOME/work/tree"; git clone -q --bare "$HOME/remote" .bare; echo "gitdir: ./.bare" > .git; git config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"; git fetch -q; git worktree add -q one moved 2>/dev/null`)
 	check("")
 	in(`cd "$HOME/work/tree/one"; git commit -q --allow-empty -m mine`)
 	check("./tree/one: commits not pushed")
@@ -753,6 +751,22 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 	}
 	in(`rm -rf "$HOME/work/again/.git/logs"`)
 	check("./again: commits not pushed")
+	// Work that the journal does not show, or no more. The other clones were made by somebody else.
+	const by = `cd "$HOME/work"; rm -rf again; git clone -q "$HOME/remote" again 2>/dev/null; cd again; export GIT_COMMITTER_EMAIL=me@example.com; git config user.name me; git config user.email me@example.com; `
+	for _, work := range []string{
+		`git worktree add -q --detach ../wt 2>/dev/null; cd ../wt; git commit -q --allow-empty -m w; git branch keep; cd ../again; git worktree remove ../wt`,
+		`git update-ref refs/heads/plumbing $(git commit-tree -m p HEAD^{tree})`,
+		`git checkout -q -b old; git commit -q --allow-empty -m o; git reflog expire --expire=now --all; git checkout -q -b newer origin/HEAD`,
+		`git clone -q . "$HOME/outside" 2>/dev/null; git -C "$HOME/outside" commit -q --allow-empty -m f; git fetch -q "$HOME/outside" HEAD:fetched; rm -rf "$HOME/outside"`,
+	} {
+		in(by + work)
+		check("./again: commits not pushed")
+	}
+	// Somebody else's pull request, updated.
+	in(`cd "$HOME/other"; git checkout -q --detach release; git commit -q --allow-empty -m a; git push -q origin HEAD:refs/pull/2/head 2>/dev/null
+` + by + `git fetch -q origin pull/2/head:pr2; git checkout -q pr2; GIT_COMMITTER_EMAIL=b@example.com git -C "$HOME/other" commit -q --allow-empty -m b; git -C "$HOME/other" push -q origin HEAD:refs/pull/2/head 2>/dev/null; git pull -q --ff-only origin pull/2/head`)
+	in(`rm -rf "$HOME/work/wt"`)
+	check("")
 	in(`rm -rf "$HOME/work/again"`)
 	check("")
 	in(`mkdir -p "$HOME/work/$(printf 'x\033[2Jy')"; cd "$HOME/work/x"*; git init -q; touch new`)

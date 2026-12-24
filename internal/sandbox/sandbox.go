@@ -209,11 +209,12 @@ func (m *Manager) destroy(ctx context.Context, f *manifest.Manifest, force bool)
 			if !force || ctx.Err() != nil { // ctx is the one of whoever runs the command, not of our own patience
 				return fmt.Errorf("%w\nThe VM is kept. destroy --force goes on without", err)
 			}
-			m.Warn(err.Error())
-		}
-		f.Collected = true
-		if err := f.Save(); err != nil {
-			return err
+			m.Warn(err.Error()) // not collected: if this destroy does not end, the next one looks at the VM
+		} else if !f.Collected {
+			f.Collected = true
+			if err := f.Save(); err != nil {
+				return err
+			}
 		}
 		if err := m.sweep(f); err != nil {
 			m.Warn(err.Error())

@@ -45,10 +45,11 @@ tar -cf - --null --no-recursion -T "$list"
 [ $? -le 1 ]`
 
 	// unpushed gives a line for each clone of ~/work that holds something its remote does not. A commit that no branch of the
-	// remote holds counts if it was made here, which git's own journal (the reflog) says: a tag or a pull request that was
-	// fetched, or a shallow clone, holds others. Without a journal, all count. A bare repository counts too, unless it is a
-	// file of the clone around it, such as a test's. What no clone shows is not seen: a folder reached by a link, the
-	// commits of a submodule or of a worktree whose folder was deleted.
+	// remote holds counts if it was made here: by the identity this clone commits with, or as git's own journal (the reflog)
+	// says. A tag or a pull request that was fetched, or a shallow clone, holds others. Without a journal, all count.
+	// A bare repository counts too, unless it is a file of the clone around it, such as a test's.
+	// A branch pushed from a clone of one branch (--depth) is a false alarm: git keeps no trace of the push. What no clone
+	// shows is not seen: a folder reached by a link, the commits of a submodule or of a worktree whose folder was deleted.
 	unpushed = `[ -d "$HOME/work" ] || exit 0
 cd "$HOME/work" || exit 2
 find . \( -name .git -prune -o -type f -name HEAD \) -exec sh -c '
@@ -62,18 +63,24 @@ case $1 in
   git -C "$d/.." ls-files --error-unmatch -- "${d##*/}/HEAD" >/dev/null 2>&1 && exit 0 ;;
 *)
   d=${1%/.git}
-  s=$(g status --porcelain --untracked-files=normal --ignore-submodules=none) || w=$bad
-  [ -z "$s" ] || w="$w, changes not committed" ;;
+  if [ "$(g rev-parse --is-bare-repository)" != true ]; then
+    s=$(g status --porcelain --untracked-files=normal --ignore-submodules=none) || w=$bad
+    [ -z "$s" ] || w="$w, changes not committed"
+  fi ;;
 esac
 s=$(g for-each-ref refs/stash) || w=$bad
 [ -z "$s" ] || w="$w, a stash"
 h=$(g rev-parse -q --verify HEAD)
 s=$(g rev-list -n 1 $h --branches --tags --not --remotes) || w=$bad
 if [ -n "$s" ] && [ -n "$(g reflog --all -n 1 --format=%H)" ]; then
-  s=$( {
+  me=$(g var GIT_COMMITTER_IDENT | sed "s/.*\(<.*>\).*/\1/")
+  mine=
+  [ -z "$me" ] || mine=$(g rev-list -n 1 --fixed-strings --committer="$me" $h --branches --tags --not --remotes)
+  [ -n "$mine" ] || mine=$( {
     g rev-list $h --branches --tags --not --remotes
-    g reflog --all --format="%H %gs" | grep -E "^[0-9a-f]+ (commit|rebase|cherry-pick|am|merge|pull|revert|filter-branch)" | cut -d " " -f 1 | sort -u
+    g reflog --all --format="%H %gs" | grep -E "^[0-9a-f]+ (commit|rebase|cherry-pick|am|merge|pull|revert|filter-branch)" | grep -vE "^[0-9a-f]+ (merge|pull)[^:]*: Fast-forward$" | cut -d " " -f 1 | sort -u
   } | sort | uniq -d | head -n 1)
+  s=$mine
 fi
 [ -z "$s" ] || w="$w, commits not pushed"
 [ -z "$w" ] || printf "%s: %s\n" "$d" "${w#, }"
