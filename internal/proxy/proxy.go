@@ -117,10 +117,10 @@ func New(c Config) (*Proxy, error) {
 		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError), // its lines hold URLs
 	}
 	quiet := slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)
-	p.outer = &http.Server{Handler: http.HandlerFunc(p.serveOuter), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute, MaxHeaderBytes: 32 << 10, ErrorLog: quiet}
+	p.outer = &http.Server{Handler: http.HandlerFunc(p.serveOuter), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute, MaxHeaderBytes: 16 << 10, ErrorLog: quiet}
 	p.inner = &http.Server{
-		HTTP2:   &http.HTTP2Config{MaxConcurrentStreams: 100},
-		Handler: http.HandlerFunc(p.serveInner), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute, MaxHeaderBytes: 32 << 10, ErrorLog: quiet,
+		HTTP2:   &http.HTTP2Config{MaxConcurrentStreams: 32},
+		Handler: http.HandlerFunc(p.serveInner), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute, MaxHeaderBytes: 16 << 10, ErrorLog: quiet,
 		TLSConfig: &tls.Config{NextProtos: []string{"h2", "http/1.1"}, MinVersion: tls.VersionTLS12},
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			return context.WithValue(ctx, tunnelKey{}, c.(*tls.Conn).NetConn().(*tunnel))
@@ -192,9 +192,23 @@ func (p *Proxy) begin(ctx context.Context) (context.Context, context.CancelFunc,
 		<-p.flying
 		return nil, nil, false
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	unlink := context.AfterFunc(p.running, cancel)
-	return ctx, sync.OnceFunc(func() { unlink(); cancel(); <-p.flying }), true
+	// A child of running: when stop returns, it is ended already. The other way round, it would end a moment later.
+	run, cancel := context.WithCancel(p.running)
+	unlink := context.AfterFunc(ctx, cancel)
+	return both{run, ctx}, sync.OnceFunc(func() { unlink(); cancel(); <-p.flying }), true
+}
+
+// both ends with a stop and holds the values of the request, which Go's server and proxy look up.
+type both struct {
+	context.Context
+	request context.Context
+}
+
+func (b both) Value(key any) any {
+	if v := b.Context.Value(key); v != nil {
+		return v
+	}
+	return b.request.Value(key)
 }
 
 var errStopped = errors.New("a forbidden value was found in a request of this sandbox: its traffic is stopped until its owner looks and resumes it")

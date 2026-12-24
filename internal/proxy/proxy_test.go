@@ -954,3 +954,32 @@ func TestHalfDone(t *testing.T) {
 		t.Error("a server that never said a word holds the tunnel")
 	}
 }
+
+// Once a stop has returned, everything that had begun is over: not a moment later.
+func TestStopIsImmediate(t *testing.T) {
+	l := newLab(t, func(c *Config) { c.OnStop = nil })
+	type key struct{}
+	for range 200 {
+		ctx, end, _ := l.begin(context.WithValue(t.Context(), key{}, "kept"))
+		below, cancel := context.WithCancel(ctx)
+		l.stop(&values.Found{Line: 1})
+		if ctx.Err() == nil || below.Err() == nil {
+			t.Fatal("a request goes on after the stop")
+		}
+		if ctx.Value(key{}) != "kept" {
+			t.Fatal("the values of the request are lost")
+		}
+		cancel()
+		end()
+		l.Resume()
+	}
+	client, leave := context.WithCancel(t.Context())
+	ctx, end, _ := l.begin(client)
+	defer end()
+	leave()
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Error("a request goes on without its client")
+	}
+}
