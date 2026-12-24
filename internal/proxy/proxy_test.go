@@ -20,7 +20,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Leynere/keyless-agent-vm/internal/values"
@@ -106,7 +108,7 @@ func newLab(t *testing.T, change func(*Config)) *lab {
 	t.Cleanup(plain.Close)
 	t.Cleanup(secure.Close)
 
-	list, err := values.Parse(strings.NewReader(value + "\tdns\nhome.example.com\thome.example.com\nforge.example.com\tforge.example.com\n"))
+	list, err := values.Parse(strings.NewReader(value + "\tdns\nhome.example.com\thome.example.com\nforge.example.com\tforge.example.com\nexample.com/our-team\nexample.com:8081/this\nexample.com:443/that\nhttps://example.com/those\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,6 +362,15 @@ func TestForbiddenValue(t *testing.T) {
 		"before a wrong use": {"GET", "https://example.com/" + value, "", "Expect", "x"},
 		"in a method":        {strings.ToUpper(value), "https://example.com/", ""},
 		"in a path logged":   {"GET", "https://api.example.com/home.example.com", ""},
+		// A host and a path, which come apart in a tunnel.
+		"over a host and a path":              {"GET", "https://example.com/our-team/x", ""},
+		"over a host and a path, encoded":     {"GET", "https://example.com/our%2Dteam", ""},
+		"over a host and a path, plain":       {"GET", "http://example.com/our-team/x", ""},
+		"over a host and a path, with a port": {"GET", "http://example.com:8080/our-team/x", ""},
+		"over a host, a port and a path":      {"GET", "https://example.com:8081/this", ""},
+		"over the port that goes unsaid":      {"GET", "https://example.com/that", ""},
+		"over a scheme, a host and a path":    {"GET", "https://example.com/those", ""},
+		"over a host and a path logged":       {"GET", "https://api.example.com/our-team", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			l := newLab(t, nil)
@@ -388,7 +399,10 @@ func TestForbiddenValue(t *testing.T) {
 				t.Error("OnStop was not called")
 			}
 			out := strings.ToLower(l.log.String())
-			if !strings.Contains(out, `"list_line"`) || strings.Contains(out, value) || strings.Contains(out, "/home.") || strings.Contains(body, value) {
+			if where, ok := strings.CutPrefix(name, "in a "); ok && slices.Contains([]string{"host", "method", "body"}, where) && !strings.Contains(out, `"where":"`+where) {
+				t.Errorf("the log does not say where: %s", out)
+			}
+			if !strings.Contains(out, `"list_line"`) || strings.Contains(out, value) || strings.Contains(out, "/home.") || strings.Contains(out, "/our-team") || strings.Contains(body, value) {
 				t.Errorf("the log: %s", out)
 			}
 			l.Resume()
@@ -669,7 +683,7 @@ func TestClosedStaysClosed(t *testing.T) {
 	l := newLab(t, nil)
 	_ = l.Close()
 	l.Resume()
-	if _, _, ok := l.begin(t.Context()); ok {
+	if _, _, err := l.begin(t.Context()); !errors.Is(err, errStopped) {
 		t.Error("Resume opens a closed proxy")
 	}
 }
@@ -897,16 +911,19 @@ func TestWorkIsBounded(t *testing.T) {
 	l := newLab(t, nil)
 	var ends []context.CancelFunc
 	for range maxFlying {
-		_, end, ok := l.begin(t.Context())
-		if !ok {
+		_, end, err := l.begin(t.Context())
+		if err != nil {
 			t.Fatal("refused below the limit")
 		}
 		ends = append(ends, end)
 	}
 	soon, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	if _, _, ok := l.begin(soon); ok {
-		t.Error("no limit")
+	if _, _, err := l.begin(soon); !errors.Is(err, errStopped) {
+		t.Errorf("no limit: %v", err)
+	}
+	if len(l.queue) != 0 {
+		t.Error("one that left still waits")
 	}
 	for _, end := range ends {
 		end()
@@ -918,6 +935,38 @@ func TestWorkIsBounded(t *testing.T) {
 	if status, _ := l.send("GET", "https://example.com/", ""); status != 200 {
 		t.Errorf("%d", status)
 	}
+	// Only so many wait: what each has sent is in memory.
+	if status, _ := l.send("GET", "https://mcp.example.com/", ""); status != 200 { // opens a tunnel
+		t.Errorf("%d", status)
+	}
+	for range maxFlying {
+		_, end, err := l.begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer end()
+	}
+	left, leave := context.WithCancel(t.Context())
+	var waiting sync.WaitGroup
+	for range maxQueue {
+		waiting.Go(func() { _, _, _ = l.begin(left) })
+	}
+	for len(l.queue) < maxQueue {
+		time.Sleep(time.Millisecond)
+	}
+	for _, to := range []string{"https://mcp.example.com/", "http://example.com/"} {
+		if status, body := l.send("GET", to, ""); status != 503 || !strings.Contains(body, errBusy.Error()) {
+			t.Errorf("one more waits: %d %s", status, body)
+		}
+	}
+	if _, status := l.raw("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nAUTH\r\n\r\n"); status != 503 {
+		t.Errorf("one more tunnel waits: %d", status)
+	}
+	if !strings.Contains(l.log.String(), "too many requests") {
+		t.Error("the log does not say so")
+	}
+	leave()
+	waiting.Wait()
 }
 
 func TestSmallThings(t *testing.T) {
@@ -953,6 +1002,108 @@ func TestStopOvertakes(t *testing.T) {
 	}
 	if status, body := l.send("GET", "https://example.com/", ""); status != 403 || !strings.Contains(body, errStopped.Error()) {
 		t.Errorf("%d %s", status, body)
+	}
+}
+
+// An address that does not answer does not hold up the next one, and no connection is left open.
+func TestSilentAddress(t *testing.T) {
+	silent, refusing, late, hanging := v4(203, 0, 114, 1), v4(203, 0, 114, 2), v4(203, 0, 114, 3), v4(203, 0, 114, 4)
+	names := fake{"slow.example.com.": {silent, silent, refusing, public}, "none.example.com.": slices.Repeat([]netip.Addr{refusing}, 10), "late.example.com.": {late, public}, "never.example.com.": slices.Repeat([]netip.Addr{silent}, 200), "example.com.": {public}, "many.example.com.": slices.Repeat([]netip.Addr{hanging}, 3*maxDials)}
+	synctest.Test(t, func(t *testing.T) { silentAddress(t, names, silent, refusing, late, hanging) }) // its clock does not wait
+}
+
+func silentAddress(t *testing.T, names Resolver, silent, refusing, late, hanging netip.Addr) {
+	p := &Proxy{Config: Config{Side: func() Side { return side }, Resolver: names}, out: make(chan struct{}, maxOut)}
+	p.running, p.cut = context.WithCancel(t.Context())
+	var open, most atomic.Int64
+	closed := make(chan struct{})
+	p.connect = func(ctx context.Context, to netip.AddrPort) (net.Conn, error) {
+		switch to.Addr() {
+		case silent:
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case refusing:
+			return nil, errors.New("refused")
+		case hanging: // it refuses after a while, longer than all the tries take to start
+			now := open.Add(1) // one at a time: each starts at its own moment
+			most.Store(max(most.Load(), now))
+			defer open.Add(-1)
+			time.Sleep(maxDials * nextDial * 5 / 4)
+			return nil, errors.New("refused")
+		case late: // it answers once another one was kept
+			<-ctx.Done()
+			near, far := net.Pipe()
+			go func() {
+				_, _ = far.Read(make([]byte, 1))
+				close(closed)
+			}()
+			return near, nil
+		}
+		near, _ := net.Pipe()
+		return near, nil
+	}
+	start := time.Now()
+	c, err := p.dialHost(t.Context(), "slow.example.com", 443)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.out) != 1 {
+		t.Errorf("an open connection takes %d places", len(p.out))
+	}
+	_ = c.Close()
+	_ = c.Close()                                      // twice is once
+	if took := time.Since(start); took != 2*nextDial { // the refused one adds no wait
+		t.Errorf("connected after %s", took)
+	}
+	start = time.Now()
+	if _, err := p.dialHost(t.Context(), "none.example.com", 443); err == nil || strings.Count(err.Error(), "refused") != 10 {
+		t.Errorf("no address answers: %v", err)
+	}
+	if took := time.Since(start); took != 0 { // each refusal starts the next one
+		t.Errorf("ten refusals took %s", took)
+	}
+	if c, err = p.dialHost(t.Context(), "late.example.com", 443); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+	<-closed // the connection that came late
+	if _, err := p.dialHost(t.Context(), "many.example.com", 443); err == nil || strings.Count(err.Error(), "refused") != 3*maxDials {
+		t.Errorf("many addresses: %v", err)
+	}
+	if most.Load() != maxDials {
+		t.Errorf("%d addresses tried at one time", most.Load())
+	}
+	// Go's client does not end what it started for a request that left: the proxy does, after a time or on a stop.
+	start = time.Now()
+	if _, err := p.dial(t.Context(), "tcp", "never.example.com:443"); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != dialTime {
+		t.Errorf("no answer at all: %v after %s", err, time.Since(start))
+	}
+	for range maxOut {
+		go func() { _, _ = p.dial(t.Context(), "tcp", "never.example.com:443") }()
+	}
+	time.Sleep(time.Second)
+	start = time.Now()
+	if c, err = p.dial(t.Context(), "tcp", "example.com:443"); err != nil || time.Since(start) != dialTime-time.Second {
+		t.Fatalf("one more host than there are places: %v after %s", err, time.Since(start))
+	}
+	_ = c.(*slot).CloseWrite() // it has no half to close
+	synctest.Wait()
+	if len(p.out) != 0 {
+		t.Errorf("%d places are lost", len(p.out))
+	}
+	go func() {
+		time.Sleep(time.Second)
+		p.stop(&values.Found{Line: 1})
+	}()
+	start = time.Now()
+	if _, err := p.dial(t.Context(), "tcp", "never.example.com:443"); !errors.Is(err, context.Canceled) || time.Since(start) != time.Second {
+		t.Errorf("a stop: %v after %s", err, time.Since(start))
+	}
+	p.Resume()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := p.dialHost(ctx, "slow.example.com", 443); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a stop: %v", err)
 	}
 }
 
@@ -1143,10 +1294,29 @@ func TestUpgraded(t *testing.T) {
 			if out := l.log.String(); !strings.Contains(out, want) {
 				t.Errorf("no %s in the log: %s", want, out)
 			}
-			if len(l.flying) != 0 {
+			if len(l.flying) != 0 || len(l.out) != 0 {
 				t.Error("its place is not given back")
 			}
 		})
+	}
+	// One that nobody asked for is not left open.
+	for _, answer := range []string{"Connection: Upgrade\r\nUpgrade: made-up", "Connection: Upgrade\r\nUpgrade: \u00e9", "Upgrade: made-up", "A: b"} {
+		l := newLab(t, nil)
+		l.connect = func(context.Context, netip.AddrPort) (net.Conn, error) {
+			near, far := pair(t)
+			go func() {
+				_, _ = http.ReadRequest(bufio.NewReader(far))
+				_, _ = io.WriteString(far, "HTTP/1.1 101 Switching Protocols\r\n"+answer+"\r\n\r\n")
+			}()
+			return near, nil
+		}
+		status, _ := l.send("GET", "http://example.com/", "")
+		for wait := time.Now().Add(5 * time.Second); len(l.out) != 0 && time.Now().Before(wait); {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if status != http.StatusBadGateway || len(l.out) != 0 {
+			t.Errorf("%q: %d, and %d places are lost", answer, status, len(l.out))
+		}
 	}
 	// A stop ends it at once, also when its server is done.
 	l := newLab(t, func(c *Config) { c.Open = true })

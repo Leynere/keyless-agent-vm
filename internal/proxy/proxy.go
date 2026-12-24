@@ -27,11 +27,16 @@ import (
 const TestHost = "self-test.keyless-agent-vm.invalid"
 
 const (
-	maxConns  = 500             // from the sandbox, open at one time
-	maxFlying = 250             // requests and tunnels at work, each with a connection to a server at most
-	maxAnswer = 64 << 10        // bytes of an answer's headers, which take many times that once read
-	bodyTime  = 5 * time.Minute // to receive a body that is held
-	halfTime  = 5 * time.Minute // without a byte, in a tunnel with one side done
+	maxConns  = 500                    // from the sandbox, open at one time
+	maxFlying = 250                    // requests and tunnels at work
+	maxQueue  = 250                    // more of them that wait for a place: what each has sent already is kept in memory
+	maxAnswer = 64 << 10               // bytes of an answer's headers, which take many times that once read
+	bodyTime  = 5 * time.Minute        // to receive a body that is held
+	halfTime  = 5 * time.Minute        // without a byte, in a tunnel with one side done
+	maxOut    = 600                    // connections to servers: of those at work, the idle ones, and what Go's client goes on with after its request left
+	dialTime  = 30 * time.Second       // to connect to a host, all its addresses included
+	nextDial  = 300 * time.Millisecond // before a host's next address is tried too
+	maxDials  = 4                      // of a host's addresses, tried at one time: a hostile name can have hundreds
 
 	maxStreams = 32       // requests at one time in an HTTP/2 connection
 	maxAhead   = 64 << 10 // bytes received of each before they are read. HTTP/2 lets a client send as many before it knows the limit
@@ -68,6 +73,8 @@ type Proxy struct {
 
 	held   *budget       // by the bodies being checked or sent
 	flying chan struct{} // the requests and tunnels at work at one time
+	queue  chan struct{} // those that wait for a place there
+	out    chan struct{} // the connections to servers, from the first try to their end
 	checks chan struct{} // the heads and bodies checked at one time: a crafted one takes a processor for a while
 	wait   time.Duration // halfTime, but in the tests
 
@@ -89,7 +96,7 @@ func New(c Config) (*Proxy, error) {
 		Config: c, stopped: c.Stopped,
 		tunnels: &tunnels{ready: make(chan net.Conn), closed: make(chan struct{})},
 		held:    &budget{left: 4 * c.MaxBody, freed: make(chan struct{})},
-		flying:  make(chan struct{}, maxFlying), checks: make(chan struct{}, max(1, runtime.NumCPU()/4)), wait: halfTime,
+		flying:  make(chan struct{}, maxFlying), queue: make(chan struct{}, maxQueue), out: make(chan struct{}, maxOut), checks: make(chan struct{}, max(1, runtime.NumCPU()/4)), wait: halfTime,
 	}
 	p.running, p.cut = context.WithCancel(context.Background())
 	dialer := &net.Dialer{Timeout: 15 * time.Second}
@@ -107,7 +114,11 @@ func New(c Config) (*Proxy, error) {
 		},
 		FlushInterval: -1, // each piece of an answer is passed on as it comes
 		ModifyResponse: func(r *http.Response) error {
-			r.Header.Del("Alt-Svc") // another way to the server, not through here
+			r.Header.Del("Alt-Svc")                            // another way to the server, not through here
+			if r.StatusCode == http.StatusSwitchingProtocols { // Go's proxy leaves it open when nobody asked for it
+				body := r.Body
+				context.AfterFunc(r.Request.Context(), func() { _ = body.Close() })
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -183,23 +194,45 @@ func (p *Proxy) Tested() bool {
 	return p.seen
 }
 
-// begin waits for a place, then gives the context of a request or a tunnel, or false while the sandbox is stopped.
-func (p *Proxy) begin(ctx context.Context) (context.Context, context.CancelFunc, bool) {
+// begin waits for a place, then gives the context of a request or a tunnel, or errStopped while the sandbox is stopped, or
+// errBusy when too many wait already.
+func (p *Proxy) begin(ctx context.Context) (context.Context, context.CancelFunc, error) {
 	select {
 	case p.flying <- struct{}{}:
-	case <-ctx.Done():
-		return nil, nil, false
+	default:
+		select {
+		case p.queue <- struct{}{}:
+		default:
+			return nil, nil, errBusy
+		}
+		defer func() { <-p.queue }()
+		select {
+		case p.flying <- struct{}{}:
+		case <-ctx.Done():
+			return nil, nil, errStopped
+		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.stopped {
 		<-p.flying
-		return nil, nil, false
+		return nil, nil, errStopped
 	}
 	// A child of running: when stop returns, it is ended already. The other way round, it would end a moment later.
 	run, cancel := context.WithCancel(p.running)
 	unlink := context.AfterFunc(ctx, cancel)
-	return both{run, ctx}, sync.OnceFunc(func() { unlink(); cancel(); <-p.flying }), true
+	return both{run, ctx}, sync.OnceFunc(func() { unlink(); cancel(); <-p.flying }), nil
+}
+
+// turnAway answers a request that begin refused.
+func (p *Proxy) turnAway(w http.ResponseWriter, r *http.Request, why error) {
+	if errors.Is(why, errBusy) {
+		p.Log.Info("refused", "why", "too many requests at one time")
+		refuse(w, r, http.StatusServiceUnavailable, why)
+		return
+	}
+	p.Log.Info("refused", "why", "stopped")
+	refuse(w, r, http.StatusForbidden, why)
 }
 
 // both ends with a stop and holds the values of the request, which Go's server and proxy look up.
@@ -214,6 +247,8 @@ func (b both) Value(key any) any {
 	}
 	return b.request.Value(key)
 }
+
+var errBusy = errors.New("this sandbox has too many requests at one time: try again when some have ended")
 
 var errStopped = errors.New("a forbidden value was found in a request of this sandbox: its traffic is stopped until its owner looks and resumes it")
 
@@ -291,10 +326,9 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		refuse(w, r, http.StatusBadRequest, err)
 		return
 	}
-	ctx, end, ok := p.begin(context.WithoutCancel(r.Context()))
-	if !ok {
-		p.Log.Info("refused", "why", "stopped")
-		refuse(w, r, http.StatusForbidden, errStopped)
+	ctx, end, err := p.begin(context.WithoutCancel(r.Context()))
+	if err != nil {
+		p.turnAway(w, r, err)
 		return
 	}
 	var server net.Conn
@@ -309,6 +343,9 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	client, buffered, err := http.NewResponseController(w).Hijack()
 	if err != nil {
+		if server != nil {
+			shut(server)
+		}
 		end()
 		return
 	}
@@ -383,10 +420,9 @@ func (p *Proxy) serveInner(w http.ResponseWriter, r *http.Request) {
 func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host string, port uint16) {
 	start := time.Now()
 	answer := &counter{ResponseWriter: w}
-	ctx, end, ok := p.begin(r.Context())
-	if !ok { // nothing is looked at, so that nothing can be learnt from a stopped proxy
-		p.Log.Info("refused", "why", "stopped")
-		refuse(answer, r, http.StatusForbidden, errStopped)
+	ctx, end, err := p.begin(r.Context())
+	if err != nil { // nothing is looked at, so that nothing can be learnt from a stopped proxy
+		p.turnAway(answer, r, err)
 		return
 	}
 	defer end()
@@ -405,6 +441,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host strin
 	if r.URL.Path == "" && r.URL.Opaque == "" {
 		r.URL.Path = "/" // http://example.com is http://example.com/
 	}
+	urls := fullURLs(r, host, port)
 	give, err := p.admit(answer, r, rule, host, port)
 	defer give()
 	var found *values.Found
@@ -419,7 +456,11 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host strin
 	// sandbox test its guesses without being stopped.
 	line := []any{"host", p.shown(host), "port", port, "method", p.shown(method(r.Method)), "url_bytes", len(r.RequestURI)}
 	if path := r.URL.EscapedPath(); rule != nil && rule.LogPath && len(path) <= maxURL {
-		line = append(line, "path", p.shown(path))
+		whole, shown := p.Values.Holds(urls), p.shown(path) // both each time: see Holds
+		if whole {                                          // a value can be over the host and the path, which the log shows apart
+			shown = hidden
+		}
+		line = append(line, "path", shown)
 	}
 	if err != nil {
 		if found != nil {
@@ -444,10 +485,12 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host strin
 	p.forward.ServeHTTP(answer, r)
 }
 
+const hidden = "(holds a forbidden value)"
+
 // shown keeps the forbidden values out of the log.
 func (p *Proxy) shown(s string) string {
 	if p.Values.Holds(s) {
-		return "(holds a forbidden value)"
+		return hidden
 	}
 	return s
 }
@@ -480,7 +523,7 @@ func (p *Proxy) admit(w http.ResponseWriter, r *http.Request, rule *Rule, host s
 	}
 	// The values come first. After any other refusal, the time that one takes would tell a right guess from a wrong one.
 	if rule == nil || !rule.Unchecked {
-		if err := p.checkHead(r, exempt); err != nil {
+		if err := p.checkHead(r, fullURLs(r, host, port), exempt); err != nil {
 			return none, err
 		}
 	}
@@ -518,14 +561,23 @@ func (p *Proxy) turn(ctx context.Context) (func(), error) {
 	}
 }
 
-func (p *Proxy) checkHead(r *http.Request, exempt []string) error {
+// fullURLs gives a request's URL as one text, with its port and without: in a tunnel, the host and the path come apart.
+func fullURLs(r *http.Request, host string, port uint16) string {
+	var all strings.Builder
+	for _, to := range []string{bracket(host), net.JoinHostPort(host, strconv.Itoa(int(port)))} {
+		all.WriteString(r.URL.Scheme + "://" + to + r.URL.RequestURI() + "\n")
+	}
+	return all.String()
+}
+
+func (p *Proxy) checkHead(r *http.Request, urls string, exempt []string) error {
 	done, err := p.turn(r.Context())
 	if err != nil {
 		return err
 	}
 	defer done()
-	for where, text := range map[string]string{"host": r.Host, "method": r.Method, "url": r.RequestURI} {
-		if err := p.Values.Check(where, []byte(text), exempt...); err != nil {
+	for _, part := range [][2]string{{"host", r.Host}, {"method", r.Method}, {"url", r.RequestURI}, {"url", urls}} {
+		if err := p.Values.Check(part[0], []byte(part[1]), exempt...); err != nil {
 			return err
 		}
 	}
@@ -598,19 +650,67 @@ func (p *Proxy) dial(ctx context.Context, _, addr string) (net.Conn, error) {
 	return p.dialHost(ctx, host, port)
 }
 
-// dialHost connects to a host by an address it has just checked.
+// dialHost connects to a host by an address it has just checked. One that does not answer does not hold up the next ones:
+// the first connection made is kept.
 func (p *Proxy) dialHost(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, dialTime)
+	defer cancel()
+	p.mu.Lock()
+	running := p.running
+	p.mu.Unlock()
+	defer context.AfterFunc(running, cancel)() // a stop ends it too
+	select {
+	case p.out <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	free, kept := sync.OnceFunc(func() { <-p.out }), false
+	defer func() {
+		if !kept {
+			free()
+		}
+	}()
 	addrs, err := p.Side().Resolve(ctx, p.Resolver, host)
 	if err != nil {
 		return nil, err
 	}
-	var errs []error
-	for _, a := range addrs {
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	results := make(chan result)
+	try := func(a netip.Addr) {
 		c, err := p.connect(ctx, netip.AddrPortFrom(a, port))
-		if err == nil {
-			return c, nil
+		select {
+		case results <- result{c, err}:
+		case <-ctx.Done():
+			if err == nil {
+				_ = c.Close() // another one was kept
+			}
 		}
-		errs = append(errs, err)
+	}
+	var errs []error
+	next := time.After(0)
+	for trying := 0; trying+len(addrs) > 0; {
+		select {
+		case <-next:
+			go try(addrs[0])
+			trying, addrs, next = trying+1, addrs[1:], nil
+			if len(addrs) > 0 && trying < maxDials {
+				next = time.After(nextDial)
+			}
+		case r := <-results:
+			if r.err == nil {
+				kept = true
+				return &slot{r.conn, free}, nil
+			}
+			trying, errs = trying-1, append(errs, r.err)
+			if len(addrs) > 0 {
+				next = time.After(0)
+			}
+		case <-ctx.Done():
+			return nil, errors.Join(append(errs, ctx.Err())...)
+		}
 	}
 	return nil, errors.Join(errs...)
 }

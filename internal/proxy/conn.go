@@ -108,7 +108,12 @@ func (s *slot) Close() error {
 	return s.Conn.Close()
 }
 
-func (s *slot) CloseWrite() error { return s.Conn.(interface{ CloseWrite() error }).CloseWrite() }
+func (s *slot) CloseWrite() error {
+	if half, ok := s.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return s.Close()
+}
 
 // patient is a side of a tunnel. Once the other is done, it may stay silent for wait only.
 type patient struct {
