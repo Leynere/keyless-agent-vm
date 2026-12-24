@@ -135,7 +135,7 @@ func holdsRefused(line string, allowed map[string]bool) bool {
 	for _, m := range v6.FindAllStringIndex(line, -1) {
 		word, before, after := line[m[0]:m[1]], line[:m[0]], line[m[1]:]
 		if endsWithWord(before) {
-			// "ip6:2a01:..." or "host:2a01:...": what is before the first colon belongs to the name.
+			// "ip6:2d00:..." or "host:2d00:...": what is before the first colon belongs to the name.
 			_, word, _ = strings.Cut(word, ":")
 		}
 		if startsWithWord(after) || !strings.ContainsAny(word, "0123456789") {

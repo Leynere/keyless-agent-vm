@@ -45,11 +45,17 @@ tar -cf - --null --no-recursion -T "$list"
 [ $? -le 1 ]`
 
 	// unpushed gives a line for each clone of ~/work that holds something its remote does not. A commit is safe if a remote
-	// holds it now, which the remote is asked, or if git's journal (the reflog) says that it came from there: a pull request
-	// changed since, or the old commit of a shallow clone. Any other counts, whoever made it and however.
+	// holds it now, which the remote is asked, or if git's journal (the reflog) says that it came from there and was not made
+	// here: a pull request changed since, or the old commit of a shallow clone. Any other counts, whoever made it and however.
 	// A bare repository is looked at too, unless it is a file of the clone around it, such as a test's.
-	// Not seen: a folder reached by a link, the commits of a submodule or of a worktree whose folder was deleted, and that a
-	// remote is itself a folder of the VM.
+	//
+	// It needs the network: without it, a commit that only the remote can answer for counts. So does a commit fetched by its
+	// number, and a branch pushed from a shallow clone that somebody continued.
+	//
+	// Not seen: files that git ignores, commits that no branch or tag holds, a branch that was deleted or overwritten on the
+	// remote since the last fetch, a folder reached by a link, the commits of a submodule or of a worktree whose folder was
+	// deleted, that a remote is itself a folder of the VM, and new files where core.bare was set by hand in a clone whose .git
+	// is elsewhere and that never held anything.
 	unpushed = `[ -d "$HOME/work" ] || exit 0
 cd "$HOME/work" || exit 2
 find . \( -name .git -prune -o -type f -name HEAD \) -exec sh -c '
@@ -63,7 +69,8 @@ case $1 in
   git -C "$d/.." ls-files --error-unmatch -- "${d##*/}/HEAD" >/dev/null 2>&1 && exit 0 ;;
 *)
   d=${1%/.git}
-  if [ "$(g rev-parse --is-bare-repository)" != true ]; then
+  # Worktrees around a bare repository: a .git file, and no index. core.bare alone can be set in any clone.
+  if [ -d "$d/.git" ] || [ "$(g rev-parse --is-bare-repository)" != true ] || [ -e "$(g rev-parse --absolute-git-dir)/index" ]; then
     s=$(g status --porcelain --untracked-files=normal --ignore-submodules=none) || w=$bad
     [ -z "$s" ] || w="$w, changes not committed"
   fi ;;
@@ -74,12 +81,16 @@ h=$(g rev-parse -q --verify HEAD)
 s=$(g rev-list -n 1 $h --branches --tags --not --remotes) || w=$bad
 if [ -n "$s" ]; then
   names=$(g remote | grep -E "^[A-Za-z0-9_-]+$" | paste -s -d "|" -)
+  made=$(g reflog --all --format="%H %gs" | grep -E "^[0-9a-f]+ (commit|rebase|cherry-pick|am|merge|pull|revert|filter-branch)" |
+    grep -vE "^[0-9a-f]+ ((merge|pull)[^:]*: Fast-forward|[^:]*\(start\): checkout .*|[^:]*\(finish\): .*)$" | cut -d " " -f 1 | sort -u)
   held=$(
     g remote | while IFS= read -r r; do
-      GIT_TERMINAL_PROMPT=0 timeout -k 2 20 git -C "$d" ls-remote "$r" </dev/null 2>/dev/null || echo silent
+      GIT_TERMINAL_PROMPT=0 timeout -k 2 10 git -C "$d" ls-remote "$r" </dev/null 2>/dev/null || echo silent
     done | cut -f 1
-    g reflog --remotes --format=%H
-    g reflog --all --format="%H %gs" | grep -E "^[0-9a-f]+ (clone: from |(fetch|pull)( -[^ ]+)* (${names:-/})[ :].*: ([Ff]ast-forward|forced-update|storing (head|ref|tag))$)" | cut -d " " -f 1
+    {
+      g reflog --remotes --format="%H %gs" | grep -E "^[0-9a-f]+ (clone|fetch|pull|remote update)[ :]"
+      g reflog --all --format="%H %gs" | grep -E "^[0-9a-f]+ (clone: from |(fetch|pull)( -[^ ]+)* (${names:-/})[ :].*: ([Ff]ast-forward|forced-update|storing (head|ref|tag))$)"
+    } | cut -d " " -f 1 | sort -u | { cat; printf "%s\n" "$made" "$made"; } | sort | uniq -u
   )
   s=$(printf "%s\n" "$held" | sort -u | GIT_NO_LAZY_FETCH=1 git -C "$d" cat-file --batch-check 2>/dev/null | sed -n -E "s/^([0-9a-f]+) (commit|tag) .*/^\1/p" |
     g rev-list -n 1 --stdin $h --branches --tags --not --remotes) || w=$bad

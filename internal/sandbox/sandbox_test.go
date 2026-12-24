@@ -611,6 +611,24 @@ func TestWorkAfterDestroyBegan(t *testing.T) {
 	if err := l.Destroy(ctx, "dev", false); err != nil || checks == 0 {
 		t.Errorf("deleted without a look: %v", err)
 	}
+	// One that ended its look but not its work, then a VM that ran again, a refusal, and a stop outside the CLI.
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	l.token(t)
+	l.fail = "revoke"
+	vm = filepath.Base(l.home(t))
+	if err := l.Destroy(ctx, "dev", false); err == nil {
+		t.Fatal("a token that is not revoked is forgotten")
+	}
+	l.vms[vm], l.archive, l.fail = runtime.Running, pack(t, "a", tar.TypeSymlink), ""
+	if err := l.Destroy(ctx, "dev", false); err == nil {
+		t.Fatal("transcripts that cannot be collected are given up")
+	}
+	checks, l.vms[vm], l.archive = 0, runtime.Stopped, nil
+	if err := l.Destroy(ctx, "dev", false); err != nil || checks == 0 {
+		t.Errorf("deleted without a look: %v", err)
+	}
 }
 
 // A start that was killed leaves a VM that nobody has checked.
@@ -778,11 +796,41 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 	for _, from := range []struct{ ref, fetch string }{
 		{"refs/heads/redone", `git fetch -q; git checkout -q -b l origin/redone`},
 		{"refs/pull/3/head", `git fetch -q origin pull/3/head:pr3`},
+		{"refs/heads/redone", `git fetch -q; git checkout -q -b l release; git rebase -q origin/redone`}, // nothing of its own
 	} {
 		redo := `cd "$HOME/other"; git checkout -q --detach release; git commit -q --allow-empty -m "$(date +%N)"; git push -q -f origin HEAD:` + from.ref + ` 2>/dev/null; `
 		in(by + redo + `cd "$HOME/work/again"; ` + from.fetch + `; ` + redo + `cd "$HOME/work/again"; git fetch -q`)
 		check("")
 	}
+	// Pushed, then overwritten by a push from here: only a branch of here holds the first version.
+	in(by + `git checkout -q -b topic2; git commit -q --allow-empty -m first; git push -q origin topic2 2>/dev/null; git branch backup; git commit -q --amend --allow-empty -m second`)
+	check("./again: commits not pushed")
+	in(`cd "$HOME/work/again"; git push -q -f origin topic2 2>/dev/null`)
+	check("./again: commits not pushed")
+	in(`cd "$HOME/work/again"; git branch -q -D backup`)
+	check("")
+	// The same, where the journal also says that the first version was fetched.
+	const first = `git checkout -q -b topic3; git commit -q --allow-empty -m "$(date +%N)"; git branch backup; `
+	const second = `; git commit -q --amend --allow-empty -m second; git push -q -f "$HOME/remote" HEAD:refs/heads/topic3 2>/dev/null; git fetch -q`
+	for _, work := range []string{
+		by + first + `git push -q -f "$HOME/remote" topic3 2>/dev/null; git fetch -q` + second,
+		by + first + `git push -q -f origin topic3 2>/dev/null` + second + `; rm -rf .git/logs/HEAD .git/logs/refs/heads`,
+		by + first + `git push -q -f origin topic3 2>/dev/null; git remote rename origin up 2>/dev/null` + second,
+		by + `cd ..; rm -rf again; git clone -q --depth 1 "file://$HOME/remote" again 2>/dev/null; cd again; ` + first + `git push -q -f origin topic3 2>/dev/null; git remote set-branches --add origin topic3; git fetch -q` + second,
+	} {
+		in(work)
+		check("./again: commits not pushed")
+	}
+	// A clone that says it is bare, with its .git as a folder or elsewhere.
+	in(by + `git config core.bare true; touch new`)
+	check("./again: cannot be read by git")
+	in(`cd "$HOME/work/again"; git config core.bare false; mv .git "$HOME/moved.git"; echo "gitdir: $HOME/moved.git" > .git; git config core.bare true`)
+	check("./again: cannot be read by git")
+	in(`cd "$HOME/work/again"; git config core.bare false`)
+	check("./again: changes not committed")
+	in(`rm -rf "$HOME/moved.git"`)
+	in(`cd "$HOME/work"; rm -rf again; git init -q again; cd again; touch new; git config core.bare true`)
+	check("./again: cannot be read by git")
 	// A branch pushed from a clone of one branch, of which git keeps no trace, then without its remote.
 	in(by + `cd ..; rm -rf again; git clone -q --depth 1 "file://$HOME/remote" again 2>/dev/null; cd again; git checkout -q -b topic; git commit -q --allow-empty -m t; git push -q origin HEAD:refs/heads/topic 2>/dev/null`)
 	check("")

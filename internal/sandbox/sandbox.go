@@ -239,7 +239,8 @@ func (m *Manager) destroy(ctx context.Context, f *manifest.Manifest, force bool)
 }
 
 // leave checks that no work is lost with the VM, collects the transcripts, and leaves the VM stopped: nothing happens in it
-// between what was looked at and its end.
+// between what was looked at and its end. If destroy ends there, and somebody starts then stops the VM without the CLI, the
+// next destroy does not see it.
 func (m *Manager) leave(ctx context.Context, f *manifest.Manifest, force bool) error {
 	states, err := m.Runtime.States(ctx)
 	if err != nil {
@@ -247,6 +248,12 @@ func (m *Manager) leave(ctx context.Context, f *manifest.Manifest, force bool) e
 	}
 	switch states[f.VM()] {
 	case runtime.Running:
+		if f.Collected { // it ran since: what was looked at is no more what it holds
+			f.Collected = false
+			if err := f.Save(); err != nil {
+				return err
+			}
+		}
 	case runtime.Stopped:
 		if f.Collected {
 			return nil
