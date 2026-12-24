@@ -316,3 +316,16 @@ func BenchmarkCheck(b *testing.B) {
 		})
 	}
 }
+
+func TestHex(t *testing.T) {
+	for in, want := range map[string]rune{"0000": 0, "09af": 0x9af, "09AF": 0x9af, "fFfF": 0xffff} {
+		if got, ok := hex([]byte("x"+in), 1, 4); !ok || got != want {
+			t.Errorf("%s: %x, %v", in, got, ok)
+		}
+	}
+	for _, in := range []string{"", "123", "12g4", "+123", "-123", "1_23", "12@4", "12`4", " 123", "12\x104"} {
+		if _, ok := hex([]byte(in), 0, 4); ok {
+			t.Errorf("%q is read", in)
+		}
+	}
+}

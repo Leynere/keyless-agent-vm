@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"regexp"
-	"strconv"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -104,8 +103,18 @@ func hex(b []byte, at, digits int) (rune, bool) {
 	if at+digits > len(b) {
 		return 0, false
 	}
-	n, err := strconv.ParseUint(string(b[at:at+digits]), 16, 16) // four digits at most
-	return rune(n), err == nil
+	var n rune
+	for _, c := range b[at : at+digits] {
+		switch low := c | 0x20; {
+		case '0' <= c && c <= '9':
+			n = n<<4 | rune(c-'0')
+		case 'a' <= low && low <= 'f':
+			n = n<<4 | rune(low-'a'+10)
+		default:
+			return 0, false
+		}
+	}
+	return n, true
 }
 
 // unwide drops zeros, which makes UTF-16 read like the rest.
