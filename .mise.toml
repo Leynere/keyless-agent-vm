@@ -1,0 +1,10 @@
+# The versions of every tool this repo uses, locally, in a sandbox and in CI. The release build does not read this file:
+# it pins its own (docs/plan.md, "Repo and publication").
+[tools]
+go = "1.27.5"
+task = "3.55.0"
+uv = "0.14.0"
+"pipx:pre-commit" = "4.7.0"
+"pipx:zizmor" = "1.33.1"
+gitleaks = "8.30.1"
+"go:golang.org/x/vuln/cmd/govulncheck" = "1.11.0"

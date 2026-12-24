@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "identities.github: the only identity that writes",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["account", "repos"],
+  "properties": {
+    "account": { "enum": ["bot"] },
+    "repos": {
+      "description": "The only repos this sandbox reaches with its token. The upstreams and the bot's forks of them count as listed.",
+      "$ref": "#/$defs/repos"
+    },
+    "upstreams": {
+      "description": "Public repos it works on from its own fork, with no role there.",
+      "$ref": "#/$defs/repos"
+    }
+  },
+  "anyOf": [
+    { "properties": { "repos": { "minItems": 1 } } },
+    { "required": ["upstreams"], "properties": { "upstreams": { "minItems": 1 } } }
+  ],
+  "$defs": {
+    "repos": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?/\\.?[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}$",
+        "not": { "description": "The repo's name, without .git.", "pattern": "\\.[gG][iI][tT]$" }
+      }
+    }
+  }
+}

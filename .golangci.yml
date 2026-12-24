@@ -1,0 +1,25 @@
+---
+version: "2"
+linters:
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+    - nolintlint
+    - revive
+    - unconvert
+    - unparam
+  settings:
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    rules:
+      # Tests open the files they make or that the repo holds.
+      - path: _test\.go$
+        linters: [gosec]
+        text: G304|G703
+formatters:
+  enable:
+    - gofmt

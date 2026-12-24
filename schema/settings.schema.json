@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "The CLI's own settings: settings.yaml in the configs folder",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "ageRecipient", "valuesList", "folders"],
+  "properties": {
+    "version": { "const": 1 },
+    "ageRecipient": {
+      "description": "The age public key that encrypts the transcripts. Never the private one.",
+      "type": "string",
+      "maxLength": 4096,
+      "pattern": "^age1[0-9a-z]{58,}$"
+    },
+    "valuesList": {
+      "description": "The full path of the forbidden-values list.",
+      "$ref": "#/$defs/path"
+    },
+    "folders": {
+      "description": "Outside both profiles and off any PATH, each one way.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["configs", "inbox", "handover", "quarantine"],
+      "properties": {
+        "configs": { "$ref": "#/$defs/path" },
+        "inbox": { "$ref": "#/$defs/path" },
+        "handover": { "$ref": "#/$defs/path" },
+        "quarantine": { "$ref": "#/$defs/path" }
+      }
+    }
+  },
+  "$defs": {
+    "path": { "type": "string", "minLength": 1, "maxLength": 1024 }
+  }
+}

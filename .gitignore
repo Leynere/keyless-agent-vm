@@ -1,0 +1,7 @@
+/dist/
+/keyless-agent-vm
+*.exe
+*.test
+*.out
+# Transcripts and logs never go in the repo (docs/plan.md, "Never in the repo").
+*.log

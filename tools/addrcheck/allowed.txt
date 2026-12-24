@@ -1,0 +1,17 @@
+# Addresses that a rule or a test is about, written exactly as here. Never one of a real network or machine.
+0.0.0.0/8           # this network
+10.0.0.0/8          # private
+100.64.0.0/10       # private, between a provider and its customers
+169.254.0.0/16      # link-local
+172.16.0.0/12       # private
+192.168.0.0/16      # private
+224.0.0.0/4         # multicast
+fc00::/7            # unique local
+fe80::/10           # link-local
+ff00::/8            # multicast
+::ffff:0:0/96       # IPv4 inside IPv6
+::ffff              # its start, as the plan writes it
+::ffff:127.0.0.1
+::127.0.0.1
+64:ff9b::/96        # NAT64
+2002::/16           # 6to4

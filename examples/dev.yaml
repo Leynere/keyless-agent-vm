@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=../schema/sandbox.schema.json
+# A sandbox config, to copy to dev.yaml in your configs folder. Replace what is in capitals.
+version: 1
+name: dev
+runtime: docker-sandboxes
+# For Docker work (k3d, kind). For an agent alone, 3G of memory and 20G of disk are enough.
+resources:
+  cpus: 2
+  memory: 6G
+  disk: 30G
+agents:
+  claude-code: {}
+  # claude-code:
+  #   config: /PATH/TO/claude-code  # your setup for this agent, made for sandboxes
+# instructions: /PATH/TO/rules.md  # shared rules, put in every agent's user instructions
+lifetime: 30d
+network:
+  mode: restricted
+  write: []
+  # write:
+  #   - host: gitlab.com  # git's fetch only
+identities:
+  github:
+    account: bot
+    repos: []
+    upstreams:
+      - OWNER/REPO
