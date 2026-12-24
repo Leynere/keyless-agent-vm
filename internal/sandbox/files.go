@@ -44,12 +44,12 @@ done
 tar -cf - --null --no-recursion -T "$list"
 [ $? -le 1 ]`
 
-	// unpushed gives a line for each clone of ~/work that holds something its remote does not. A commit that no branch of the
-	// remote holds counts if it was made here: by the identity this clone commits with, or as git's own journal (the reflog)
-	// says. A tag or a pull request that was fetched, or a shallow clone, holds others. Without a journal, all count.
-	// A bare repository counts too, unless it is a file of the clone around it, such as a test's.
-	// A branch pushed from a clone of one branch (--depth) is a false alarm: git keeps no trace of the push. What no clone
-	// shows is not seen: a folder reached by a link, the commits of a submodule or of a worktree whose folder was deleted.
+	// unpushed gives a line for each clone of ~/work that holds something its remote does not. A commit is safe if a remote
+	// holds it now, which the remote is asked, or if git's journal (the reflog) says that it came from there: a pull request
+	// changed since, or the old commit of a shallow clone. Any other counts, whoever made it and however.
+	// A bare repository is looked at too, unless it is a file of the clone around it, such as a test's.
+	// Not seen: a folder reached by a link, the commits of a submodule or of a worktree whose folder was deleted, and that a
+	// remote is itself a folder of the VM.
 	unpushed = `[ -d "$HOME/work" ] || exit 0
 cd "$HOME/work" || exit 2
 find . \( -name .git -prune -o -type f -name HEAD \) -exec sh -c '
@@ -72,17 +72,22 @@ s=$(g for-each-ref refs/stash) || w=$bad
 [ -z "$s" ] || w="$w, a stash"
 h=$(g rev-parse -q --verify HEAD)
 s=$(g rev-list -n 1 $h --branches --tags --not --remotes) || w=$bad
-if [ -n "$s" ] && [ -n "$(g reflog --all -n 1 --format=%H)" ]; then
-  me=$(g var GIT_COMMITTER_IDENT | sed "s/.*\(<.*>\).*/\1/")
-  mine=
-  [ -z "$me" ] || mine=$(g rev-list -n 1 --fixed-strings --committer="$me" $h --branches --tags --not --remotes)
-  [ -n "$mine" ] || mine=$( {
-    g rev-list $h --branches --tags --not --remotes
-    g reflog --all --format="%H %gs" | grep -E "^[0-9a-f]+ (commit|rebase|cherry-pick|am|merge|pull|revert|filter-branch)" | grep -vE "^[0-9a-f]+ (merge|pull)[^:]*: Fast-forward$" | cut -d " " -f 1 | sort -u
-  } | sort | uniq -d | head -n 1)
-  s=$mine
+if [ -n "$s" ]; then
+  names=$(g remote | grep -E "^[A-Za-z0-9_-]+$" | paste -s -d "|" -)
+  held=$(
+    g remote | while IFS= read -r r; do
+      GIT_TERMINAL_PROMPT=0 timeout -k 2 20 git -C "$d" ls-remote "$r" </dev/null 2>/dev/null || echo silent
+    done | cut -f 1
+    g reflog --remotes --format=%H
+    g reflog --all --format="%H %gs" | grep -E "^[0-9a-f]+ (clone: from |(fetch|pull)( -[^ ]+)* (${names:-/})[ :].*: ([Ff]ast-forward|forced-update|storing (head|ref|tag))$)" | cut -d " " -f 1
+  )
+  s=$(printf "%s\n" "$held" | sort -u | GIT_NO_LAZY_FETCH=1 git -C "$d" cat-file --batch-check 2>/dev/null | sed -n -E "s/^([0-9a-f]+) (commit|tag) .*/^\1/p" |
+    g rev-list -n 1 --stdin $h --branches --tags --not --remotes) || w=$bad
+  if [ -n "$s" ]; then
+    w="$w, commits not pushed"
+    case $held in *silent*) w="$w (a remote did not answer)" ;; esac
+  fi
 fi
-[ -z "$s" ] || w="$w, commits not pushed"
 [ -z "$w" ] || printf "%s: %s\n" "$d" "${w#, }"
 ' sh {} \;`
 )

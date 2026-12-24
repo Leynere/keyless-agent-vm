@@ -723,6 +723,8 @@ func TestScripts(t *testing.T) {
 	in(`git clone -q "$HOME/remote" "$HOME/other"; cd "$HOME/other"; git checkout -q --detach; git commit -q --allow-empty -m r; git tag release; git push -q --tags origin 2>/dev/null; ` + clone + "git fetch -q --tags")
 	check("")
 	in(`git clone -q --bare "$HOME/remote" "$HOME/work/bare"`)
+	check("")
+	in(`cd "$HOME/work/bare"; git update-ref refs/heads/plumbing $(git commit-tree -m p HEAD^{tree})`)
 	check("./bare: commits not pushed")
 	in(`rm -rf "$HOME/work/bare"`)
 	check("")
@@ -758,6 +760,9 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 		`git update-ref refs/heads/plumbing $(git commit-tree -m p HEAD^{tree})`,
 		`git checkout -q -b old; git commit -q --allow-empty -m o; git reflog expire --expire=now --all; git checkout -q -b newer origin/HEAD`,
 		`git clone -q . "$HOME/outside" 2>/dev/null; git -C "$HOME/outside" commit -q --allow-empty -m f; git fetch -q "$HOME/outside" HEAD:fetched; rm -rf "$HOME/outside"`,
+		`GIT_COMMITTER_EMAIL=b@example.com git commit -q --allow-empty -m b; git reflog expire --expire=now --all`,
+		`git fetch -q origin pull/1/head:pr1; git checkout -q pr1; GIT_COMMITTER_EMAIL=b@example.com git commit -q --allow-empty -m b; git reflog expire --expire=now --all`,
+		`GIT_COMMITTER_EMAIL=b@example.com git -c core.logAllRefUpdates=false commit -q --allow-empty -m b`,
 	} {
 		in(by + work)
 		check("./again: commits not pushed")
@@ -766,6 +771,24 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 	in(`cd "$HOME/other"; git checkout -q --detach release; git commit -q --allow-empty -m a; git push -q origin HEAD:refs/pull/2/head 2>/dev/null
 ` + by + `git fetch -q origin pull/2/head:pr2; git checkout -q pr2; GIT_COMMITTER_EMAIL=b@example.com git -C "$HOME/other" commit -q --allow-empty -m b; git -C "$HOME/other" push -q origin HEAD:refs/pull/2/head 2>/dev/null; git pull -q --ff-only origin pull/2/head`)
 	in(`rm -rf "$HOME/work/wt"`)
+	check("")
+	in(`cd "$HOME/work/again"; git reflog expire --expire=now --all`) // the remote says it alone
+	check("")
+	// Somebody else's branch and pull request, fetched, then replaced on the remote: only the journal says where they came from.
+	for _, from := range []struct{ ref, fetch string }{
+		{"refs/heads/redone", `git fetch -q; git checkout -q -b l origin/redone`},
+		{"refs/pull/3/head", `git fetch -q origin pull/3/head:pr3`},
+	} {
+		redo := `cd "$HOME/other"; git checkout -q --detach release; git commit -q --allow-empty -m "$(date +%N)"; git push -q -f origin HEAD:` + from.ref + ` 2>/dev/null; `
+		in(by + redo + `cd "$HOME/work/again"; ` + from.fetch + `; ` + redo + `cd "$HOME/work/again"; git fetch -q`)
+		check("")
+	}
+	// A branch pushed from a clone of one branch, of which git keeps no trace, then without its remote.
+	in(by + `cd ..; rm -rf again; git clone -q --depth 1 "file://$HOME/remote" again 2>/dev/null; cd again; git checkout -q -b topic; git commit -q --allow-empty -m t; git push -q origin HEAD:refs/heads/topic 2>/dev/null`)
+	check("")
+	in(`mv "$HOME/remote" "$HOME/gone"`)
+	check("./again: commits not pushed (a remote did not answer)")
+	in(`mv "$HOME/gone" "$HOME/remote"`)
 	check("")
 	in(`rm -rf "$HOME/work/again"`)
 	check("")
