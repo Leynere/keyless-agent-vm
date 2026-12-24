@@ -36,10 +36,13 @@ var (
 	encoded    = regexp.MustCompile(`%[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\x[0-9A-Fa-f]{2}|\[[0-9;]*[mK]`) // the last: a terminal's colors
 	v4         = regexp.MustCompile(`[0-9]{1,3}(?:\.[0-9]{1,3}){3}`)
 	v6         = regexp.MustCompile(`[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*`)
-	dashed     = regexp.MustCompile(`(?i)\bip-([0-9]{1,3}(?:-[0-9]{1,3}){3})\b`) // the host names some clouds give
-	prerelease = regexp.MustCompile(`(?i)^-(alpha|beta|pre|rc)`)
+	dashed     = regexp.MustCompile(`(?i)\b(?:ip|ec2)-([0-9]{1,3}(?:-[0-9]{1,3}){3})\b`) // the host names some clouds give
+	prerelease = regexp.MustCompile(`(?i)^-(alpha|beta|pre|preview|prerelease|rc)[.-]?[0-9]*([^A-Za-z0-9-]|$)`)
 	mask       = regexp.MustCompile(`^/[0-9]{1,3}`)
 )
+
+// expression reads a regular expression as the text it looks for.
+var expression = strings.NewReplacer(`\\.`, ".", `\.`, ".", `\b`, " ")
 
 func main() {
 	allowed := readAllowed(allowedList)
@@ -110,7 +113,8 @@ func refused(line string, allowed map[string]bool) bool {
 	line = escapes.ReplaceAllString(line, "  ")
 	// An encoded character ends with a letter or a digit, which would make the address after it part of a name. The line is
 	// read as it is too: a "%" can also come just before an address, whose first two digits are then no code.
-	return holdsRefused(line, allowed) || holdsRefused(encoded.ReplaceAllString(line, " "), allowed)
+	decoded := encoded.ReplaceAllString(line, " ")
+	return holdsRefused(line, allowed) || holdsRefused(decoded, allowed) || holdsRefused(expression.Replace(decoded), allowed)
 }
 
 func holdsRefused(line string, allowed map[string]bool) bool {

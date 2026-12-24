@@ -19,12 +19,27 @@ func TestRun(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The CLI's own settings: another schema, picked by the name of the file. A full path has a drive on Windows.
+	example, err := os.ReadFile("../../examples/settings.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, wrong := filepath.Join(dir, "settings.yaml"), filepath.Join(t.TempDir(), "settings.yaml")
+	for p, b := range map[string]string{
+		settings: strings.ReplaceAll(string(example), "/srv", filepath.VolumeName(dir)+"/srv"), wrong: string(good),
+	} {
+		if err := os.WriteFile(p, []byte(b), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, c := range []struct {
 		args     []string
 		out, err string
 	}{
 		{[]string{"check", dev}, "dev.yaml: ok", ""},
 		{[]string{"check", other, dev}, "dev.yaml: ok", "same name"},
+		{[]string{"check", settings}, "settings.yaml: ok", ""},
+		{[]string{"check", wrong}, "", "ageRecipient"},
 		{[]string{"check", filepath.Join(dir, "none.yaml")}, "", "none.yaml"},
 		{[]string{"check"}, "", "usage"},
 		{[]string{"create", "dev"}, "", "usage"},

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -26,6 +27,8 @@ func TestRefused(t *testing.T) {
 		"http%3A%2F%2F" + private + "%2Fx", "http%3a%2f%2f" + private, "%5B" + v6 + "%5D", `"a\u003d` + private + `\u0022"`,
 		`\u0022` + v6 + `\u0022`, `\x3d` + private, "\x1b[32m" + private + "\x1b[0m", "\x1b[01;31m\x1b[K" + v6 + "\x1b[m",
 		`\u001b[32m` + private, `\033[1;32m` + private, "%" + ip(10, 1, 2, 3),
+		private + "-pre-prod", private + "-president", private + "-rc1-eth0", strings.ReplaceAll(private, ".", `\.`),
+		strings.ReplaceAll(private, ".", `\\.`), `\b` + strings.ReplaceAll(private, ".", `\.`) + `\b`, "ec2-" + strings.ReplaceAll(public, ".", "-") + ".compute",
 	} {
 		if !refused(line, allowed) {
 			t.Errorf("let through: %s", line)
@@ -38,7 +41,8 @@ func TestRefused(t *testing.T) {
 		"::add-mask::x", "::add-path::", "Chrome/131.0.0.0", "1.2.3.4-rc1", "a::b", "std::cout", "aa:bb:cc:dd:ee:ff",
 		"host:127.0.0.1:80", "1.2.0.192.in-addr.arpa", "ip-192-0-2-1.internal", "::ffff:192.0.2.1",
 		"http%3A%2F%2F192.0.2.10%2Fx", "%5B2001:db8::1%5D", `\u003d127.0.0.1`, "\x1b[32m127.0.0.1\x1b[0m",
-		"%20v" + public, `\u0022v` + public, "\x1b[32mv" + public, "\x1b[32m1.2.3.4-rc1",
+		"%20v" + public, `\u0022v` + public, "\x1b[32mv" + public, "\x1b[32m1.2.3.4-rc1", "1.2.3.4-beta.2", "1.2.3.4-pre", "1.2.3.4-preview.1", "1.2.3.4-preview3", "1.2.3.4-prerelease",
+		`192\.0\.2\.1`, `v` + strings.ReplaceAll(public, ".", `\.`), "ec2-192-0-2-1.compute",
 	} {
 		if refused(line, allowed) {
 			t.Errorf("refused: %s", line)
