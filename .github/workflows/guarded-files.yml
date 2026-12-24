@@ -1,0 +1,67 @@
+# Fails a pull request that changes the dependencies, the tools and tasks that run on a machine of mine or in CI, the
+# checks themselves, or the agents' instructions and settings, until I add the label "guarded files reviewed" on its last
+# commit. Only the event of that label, added by me, passes: a later push, or another label, fails again until I remove
+# the label and add it back. The rule is written here and not in a script of the repo, because an agent's token cannot
+# change a workflow.
+name: guarded files
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guarded-files-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guarded-files:
+    name: guarded files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Look for guarded files
+        env:
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+          SENDER: ${{ github.event.sender.login }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          # The checkout is the merge of the pull request into main: its first parent is main.
+          # -z: without it, git puts quotes around an unusual name, and the patterns would miss it. A link or a submodule
+          # in the place of a folder shows as the folder's name alone, hence (/|$).
+          changed="$(git diff --name-only --no-renames --ignore-submodules=none -z HEAD^1 HEAD | tr '\0' '\n')"
+          guarded="$(LC_ALL=C grep -aiE \
+            -e '(^|/)go\.(mod|sum|work|work\.sum)$' \
+            -e '(^|/)vendor(/|$)' \
+            -e '(^|/)\.?mise[^/]*\.(toml|lock)$' \
+            -e '(^|/)(\.?mise|\.?mise-tasks|\.config)(/|$)' \
+            -e '(^|/)\.tool-versions$' \
+            -e '(^|/)taskfile(\.dist)?\.ya?ml$' \
+            -e '(^|/)\.taskrc\.ya?ml$' \
+            -e '(^|/)\.(pre-commit-config|gitleaks|golangci|yamllint|gitattributes|gitmodules)[^/]*$' \
+            -e '(^|/)zizmor\.ya?ml$' \
+            -e '(^|/)(\.claude|\.vscode)(/|$)' \
+            -e '(^|/)(\.mcp\.json|agents(\.[^/]*)?\.md|claude(\.[^/]*)?\.md)$' \
+            -e '^(\.github|scripts|tools)(/|$)' \
+            <<<"$changed" || true)"
+          if [ -z "$guarded" ]; then
+            echo "No guarded file changed."
+            exit 0
+          fi
+          echo "Guarded files changed:"
+          echo "$guarded"
+          if [ "$ACTION" = labeled ] && [ "$LABEL" = "guarded files reviewed" ] && [ "$SENDER" = "$OWNER" ]; then
+            echo "Reviewed: the label was just added by the owner."
+            exit 0
+          fi
+          echo "::error::The owner reviews these files, then adds the label \"guarded files reviewed\" (again after each push)."
+          exit 1

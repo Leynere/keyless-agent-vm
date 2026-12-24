@@ -1,0 +1,51 @@
+---
+version: "3"
+
+tasks:
+  default:
+    desc: List the tasks
+    silent: true
+    cmds:
+      - task --list
+
+  setup:
+    desc: Install the pinned tools and the git hooks
+    cmds:
+      - mise install
+      # pre-commit refuses to install where core.hooksPath is set: there, that hooks folder runs it.
+      - git config core.hooksPath > /dev/null || pre-commit install --install-hooks
+
+  build:
+    desc: Build the CLI into dist/
+    cmds:
+      - go build -trimpath -o dist/ ./cmd/keyless-agent-vm
+
+  lint:
+    desc: Run every hook on all files, as CI does
+    cmds:
+      - pre-commit run --all-files --show-diff-on-failure
+
+  test:
+    desc: Run the tests with the race detector (needs a C compiler)
+    cmds:
+      - go test -race ./...
+
+  fuzz:
+    desc: Run each fuzz target for FUZZTIME (20s by default)
+    cmds:
+      - bash scripts/fuzz.sh {{.FUZZTIME | default "20s"}}
+
+  vuln:
+    desc: Look for known vulnerabilities in what the code calls
+    cmds:
+      - govulncheck -test ./...
+
+  secrets:
+    desc: Scan the whole history for secrets
+    cmds:
+      - gitleaks git --redact --no-banner
+
+  zizmor:
+    desc: Check the workflows for security mistakes
+    cmds:
+      - zizmor --offline .github

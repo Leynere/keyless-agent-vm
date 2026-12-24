@@ -2,7 +2,7 @@
 
 VMs where AI coding agents have full control (root, Docker, any tool they install) while holding no key: every identity's login stays in a proxy outside the VM, which adds it only to requests for its own service (the agent's own login too, where the runtime or the proxy can hold it).
 
-**Status: early stage, nothing to use yet.** The design and the work are in [docs/plan.md](docs/plan.md); its stages are the milestones and its entries the issues.
+**Status: early stage, nothing to use yet.** The CLI only checks its config files. The design and the work are in [docs/plan.md](docs/plan.md); its stages are the milestones and its entries the issues.
 
 **Built for my own use, shared as is.** No support is promised, and issues or pull requests from others may go unanswered.
 
@@ -18,7 +18,11 @@ It will need a paid Claude plan, since remote control requires one, and a free D
 
 Why not an existing tool: none found combines a VM on any OS, agents already under remote control, and identities created and revoked with the sandbox; the survey is in the plan's [What already exists](docs/plan.md#what-already-exists).
 
-What it does not cover is listed in the plan's [threat model outline](docs/plan.md#threat-model-outline), and will be in `THREAT_MODEL.md`.
+What it protects, what is built so far, and what it does not cover are in [THREAT_MODEL.md](THREAT_MODEL.md).
+
+## Working on it
+
+With [mise](https://mise.jdx.dev) active in your shell: `mise install`, `task setup`, then `task lint` and `task test`. Agents follow [AGENTS.md](AGENTS.md). A sandbox config is described by its [schema](schema/sandbox.schema.json) and an [example](examples/dev.yaml), and checked with `keyless-agent-vm check <file>`.
 
 ## Security
 

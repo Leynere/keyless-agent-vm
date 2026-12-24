@@ -195,7 +195,7 @@ Decided on 2026-12-19. The core is the same for every service: the config, the l
 
 ### Sandbox config
 
-Sketch, to settle in F4:
+Sketch, settled in F4 ([the schema](../schema/sandbox.schema.json), [an example](../examples/dev.yaml)):
 
 ```yaml
 # <name>.yaml in the configs folder (Isolation), one per sandbox: `create <name>` reads it
@@ -210,7 +210,7 @@ instructions: <file on my machine>   # optional: shared rules, in every agent's 
 lifetime: 30d                   # the identities expire after this; each start renews them, GitHub's token aside (Lifecycle)
 # no tool or repo list: the agent clones what it works on and installs what each repo asks for (Tools)
 network:                        # restricted by default (D8): reads anywhere, writes only to the write identities' hosts
-  write: []                     # other hosts that take a POST, git's fetch only (another forge's `git clone`)
+  write: []                     # [{ host: <host> }]: other hosts that take a POST, git's fetch only (another forge's `git clone`)
   # write: [{ host: <host>, any: true }]   # POST (and DELETE for older MCP servers) there, with MCP's headers: a remote MCP server with no login, a way out (Network)
   # unreadable: allow           # lets through uploads the forbidden-values check cannot read (binary files, archives)
   # mode: open                  # the proxy lets everything through but my side
@@ -227,7 +227,7 @@ identities:                     # all held by the proxy, none in the VM (D9)
 
 Each agent adapter brings the schema of its own entry, so an option of one agent is refused under another.
 
-The CLI's own settings sit next to the configs: the `age` public key that encrypts the transcripts, the path of the forbidden-values list, and the shared folders ([Isolation](#isolation)).
+The CLI's own settings sit next to the configs, in `settings.yaml`: the `age` public key that encrypts the transcripts, the path of the forbidden-values list, and the shared folders ([Isolation](#isolation)). The format settled in F4 is in `schema/` and `examples/`; an entry of `network.write` is always written `{ host: <host> }`, with `any: true` if it needs it.
 
 **The forbidden-values list** (where it lives, settled on 2026-12-19): one file in the configs folder, git-ignored so it is never committed to the config repo, read by my own git hook and by the CLI's account, never by a sandbox, never in a repo the bot reaches. Each entry is a value and the services it identifies, toward which it is not checked ([The proxy](#the-proxy)).
 
@@ -457,7 +457,7 @@ Decided on 2026-12-19 (D8): **restricted by default**; the agent reads the web f
 - my comments or pull request descriptions edited by the bot, so that an agent obeys text I did not write: refused by GitHub in the MVP, the bot having no role (D15); after it, edits and deletions only on what the bot wrote, checked at the proxy on REST and GraphQL; agents act only on what I wrote and nobody else edited;
 - the bot approving or merging a pull request, its own or another's, or pushing after my approval and then merging: no role on the repos it works on in the MVP (fork mode, D15); after it, on a repo where it is a collaborator, code-owner review required, mine, so its approval does not count; stale approvals dismissed; the last push approved; approvals and merges refused at the proxy; and my own merge pinned to the commit I reviewed (`--match-head-commit`), never through my bypass;
 - a tag or a release made or changed by the bot, or a binary swapped: no role on the repos it works on in the MVP (D15); after it, where it is a collaborator, a tag ruleset on creation, update and deletion, immutable releases, release writes refused at the proxy; the release job behind my approval, its binaries attested, then downloaded, checked and installed by one script of my admin account;
-- a dependency or a build tool changed by an agent's pull request so that the attested binary does harm: the release job pins Go and its tools in its workflow file, which the bot cannot change, and runs `go build` itself, never mise or `task`; a pull request touching `go.mod`, `go.sum`, `go.work`, `go.work.sum`, `vendor/`, `.mise.toml` or `Taskfile.yml` fails CI until I add a label the bot cannot, and the release job builds with `GOFLAGS=-mod=readonly`, `GOWORK=off` and `GOTOOLCHAIN=local`; `govulncheck` in CI, few dependencies;
+- a dependency or a build tool changed by an agent's pull request so that the attested binary does harm: the release job pins Go and its tools in its workflow file, which the bot cannot change, and runs `go build` itself, never mise or `task`; a pull request touching them, `.mise.toml`, `Taskfile.yml` or the checks fails CI until I add a label the bot cannot (the list is in `.github/workflows/guarded-files.yml`), and the release job builds with `GOFLAGS=-mod=readonly`, `GOWORK=off` and `GOTOOLCHAIN=local`; `govulncheck` in CI, few dependencies;
 - a rule of the proxy or of `cp` quietly weakened by an agent's pull request: the refusals of the done criteria run as automated tests in CI on every pull request, the code that reads hostile input is fuzzed, and my review;
 - a required check faked: checks pinned to GitHub Actions as their source, commit statuses refused at the proxy;
 - any identity copied out and used elsewhere or after `destroy`: none enters the VM, the proxy adds them (D9);
@@ -524,7 +524,7 @@ Decided on 2026-12-19 (D8): **restricted by default**; the agent reads the web f
 - **No identifiers in the repo**, from the first commit: a forbidden-values check from the list in the configs folder ([Sandbox config](#sandbox-config)), never printing a value, as a hook of mine in my clones (not the repo's pre-commit, [Isolation](#isolation)), and from M7, when the bot writes the commits, at the proxy on every write ([The proxy](#the-proxy)); patterns for IPs and private networks in pre-commit and CI (CI cannot see the list: it is never in the repo, and there is no repository secret); ADRs and issues use placeholders for IPs, host names, ports and zones, and the repo's agent instructions say so.
 - Before the first push: my forbidden-values hook and gitleaks in place in my clone, and one reread of the plan for anything personal (account names, my machine), from a written checklist ([publishing-checklist.md](publishing-checklist.md)) that also serves for each ADR, issue and workflow log as it is written, with placeholders. From F0: the rulesets, push protection and secret scanning, private vulnerability reporting, workflows from all external contributors waiting for my approval. No interaction limits: they also block pull requests, the bot's included, since it has no role here; agents act only on issues and comments I wrote and nobody else edited, and limits are kept for a wave of spam.
 - CI: actions pinned by SHA, `permissions: contents: read`, never `pull_request_target`, no repository secret, required checks pinned to GitHub Actions as their source. **Tests on every pull request**: `go test -race` on Linux, Windows and macOS (Windows matters most: names, file permissions, Mark of the Web); the proxy's and `cp`'s rules as automated tests, the refusals of M2 to M5's done criteria against fake upstreams, so a change that weakens a rule fails; short fuzz runs (Go's own fuzzing) on the code that reads hostile input (the `tar` stream, names, addresses, the forbidden-values decoding, GraphQL, `git`'s packs), longer ones nightly; CodeQL; Dependabot for Go modules and the actions' pinned SHAs (its `go.mod` pull requests wait for my label like any other). Free on a public repo. Builds for Windows, macOS and Linux, released only from tags I create, by a job behind my approval that attests the binaries; immutable releases, so a release's files and tag cannot change once published; on my machine, a binary is installed only once its attestation is checked.
-- **This project's own supply chain**: the release job pins Go and its build tools in its workflow file, which the bot cannot change (no `workflow` scope), and runs `go build` itself with `GOFLAGS=-mod=readonly`, `GOWORK=off` and `GOTOOLCHAIN=local`, never mise or `task`, whose files an agent's pull request can change (mise can install a binary from any release or URL); a check fails any pull request touching `go.mod`, `go.sum`, `go.work`, `go.work.sum`, `vendor/`, `.mise.toml` or `Taskfile.yml` until I add a label, which the bot cannot add (no role); `govulncheck` in CI; few dependencies.
+- **This project's own supply chain**: the release job pins Go and its build tools in its workflow file, which the bot cannot change (no `workflow` scope), and runs `go build` itself with `GOFLAGS=-mod=readonly`, `GOWORK=off` and `GOTOOLCHAIN=local`, never mise or `task`, whose files an agent's pull request can change (mise can install a binary from any release or URL); a check fails any pull request touching the dependencies (`go.mod`, `go.sum`, `go.work`, `vendor/`), the tools and tasks (`.mise.toml`, `Taskfile.yml`) or the checks and their settings (`.pre-commit-config.yaml`, `.github/`, `scripts/`, `tools/`) until I add a label, which the bot cannot add (no role); `govulncheck` in CI; few dependencies.
 
 ## Overview
 
@@ -662,11 +662,14 @@ keyless-agent-vm/
 │                                  that runs tmux and claude remote-control; the proxy's address and certificate
 ├── schema/sandbox.schema.json     the config format
 ├── examples/dev.yaml
+├── examples/settings.yaml         the CLI's own settings
+├── tools/addrcheck/               refuses real IP addresses, in the hooks and in CI
 ├── docs/
 │   ├── plan.md                    this file, copied in at F0
 │   ├── publishing-checklist.md    what never goes public, and the placeholders (F0)
 │   └── adr/                       F1 runtime, F2 agents, F3 GitHub identity…
 ├── README.md  CONTRIBUTING.md  SECURITY.md  THREAT_MODEL.md  LICENSE (Apache-2.0)
+├── AGENTS.md  CLAUDE.md           the agents' instructions (M7, first version with F4)
 ├── .mise.toml  Taskfile.yml  .pre-commit-config.yaml
 ├── .github/CODEOWNERS             every file needs my review (F0)
 └── .github/workflows/             hooks, tests, gitleaks, zizmor; binaries for Windows, macOS, Linux
@@ -683,7 +686,7 @@ keyless-agent-vm/
 **Tasks**
 - [ ] In F0's repo: the layout above; the ADRs of F1 to F3, and ADR 0000 recording D1 to D15 so issues can cite them.
 - [ ] Go module, `Taskfile` (`task lint`, `task test`), `mise` for tool versions, `pre-commit` (gitleaks, `gofmt`, `golangci-lint`, actionlint, yamllint, and a check for IP addresses and private networks: a gitleaks rule or a short script); my hook of F0 ([Isolation](#isolation)) also runs `pre-commit run` until M7 (git runs no other hook once `core.hooksPath` is set, and pre-commit refuses to install there; from M7 no repo hook runs in my clones, and the repo's hooks run in CI and in the sandboxes).
-- [ ] Pull request workflow: the same hooks, gitleaks, zizmor, `govulncheck`; `go test -race` on Linux, Windows and macOS; short fuzz runs of the fuzz targets that exist, and a nightly workflow with longer ones; a check that fails a pull request touching `go.mod`, `go.sum`, `go.work`, `go.work.sum`, `vendor/`, `.mise.toml` or `Taskfile.yml` until I add a label ([Repo and publication](#repo-and-publication)); actions pinned by SHA; Actions settings: SHA pinning enforced, `GITHUB_TOKEN` read-only, Actions not allowed to approve pull requests; no workflow started by comments or reviews (`issue_comment`, `pull_request_review`, `workflow_run`).
+- [ ] Pull request workflow: the same hooks, gitleaks, zizmor, `govulncheck`; `go test -race` on Linux, Windows and macOS; short fuzz runs of the fuzz targets that exist, and a nightly workflow with longer ones; a check that fails a pull request touching the dependencies, the tools and tasks, or the checks and their settings until I add a label, again after each push ([Repo and publication](#repo-and-publication)); actions pinned by SHA; Actions settings: SHA pinning enforced (on since 2026-12-24), `GITHUB_TOKEN` read-only, Actions not allowed to approve pull requests; no workflow started by comments or reviews (`issue_comment`, `pull_request_review`, `workflow_run`).
 - [ ] CodeQL for Go (code scanning, free on a public repo); Dependabot for Go modules and GitHub Actions, its pull requests pinned by SHA like the rest.
 - [ ] Once these checks exist, F0's `main` ruleset requires them (the hooks, the tests on the three OSes, the label check, gitleaks, zizmor, CodeQL), pinned to GitHub Actions.
 - [ ] `THREAT_MODEL.md` from the outline above and the trials' results.
@@ -706,8 +709,8 @@ Before M7, in parallel with M1 to M6: from M7 on, agents work on this repo from 
 
 **Tasks**
 - [ ] No role for the bot on this repo ([Fork mode](#fork-mode), decided on 2026-12-19): its fork made by hand, signed in as the bot.
-- [ ] Release workflow: started only by a `v*` tag (no `workflow_dispatch`), its job in an environment that needs my approval, Go and its build tools pinned in the workflow file and `go build` run directly with `GOFLAGS=-mod=readonly`, `GOWORK=off` and `GOTOOLCHAIN=local`, never mise or `task` ([Repo and publication](#repo-and-publication)), building the three binaries with an artifact attestation; immutable releases on (if GitHub Free offers them to a personal account's repo).
-- [ ] The install script my admin account runs, kept in my own scripts folder outside every repo ([Isolation](#isolation)): it downloads a release's binary, checks its attestation without any login of mine (`gh attestation verify` with `--repo`, `--signer-workflow`, `--source-ref refs/tags/v…` and `--deny-self-hosted-runners`, or offline with the bundle and GitHub's trusted root, `--bundle` and `--custom-trusted-root`), and installs that same file.
+- [ ] Release workflow: started only by a `v*` tag (no `workflow_dispatch`), its job in an environment that needs my approval, Go and its build tools pinned in the workflow file and `go build` run directly with `GOFLAGS=-mod=readonly`, `GOWORK=off` and `GOTOOLCHAIN=local`, never mise or `task` ([Repo and publication](#repo-and-publication)), building the three binaries with an artifact attestation; immutable releases on (available here, and on since 2026-12-24), so the release is made as a draft, its files attached, then published.
+- [ ] The install script my admin account runs, kept in my own scripts folder outside every repo ([Isolation](#isolation)): it downloads a release's binary, checks its attestation without any login of mine (`gh attestation verify` with `--repo`, `--signer-workflow`, `--source-ref refs/tags/v…` and `--deny-self-hosted-runners`, or offline with the bundle and GitHub's trusted root, `--bundle` and `--custom-trusted-root`), and installs that same file. Tried on 2026-12-24 on a public release: only the offline way works without a login, so the release carries its attestation's bundle as a file; a changed file, another workflow and another ref were refused.
 
 **Done when**: as the bot, pushing a branch or a `v*` tag, approving in a way that counts, merging, creating or editing a release and posting a commit status are refused, and a pull request from its fork runs workflows only after my approval; a first `v*` tag builds attested binaries after my approval, and its release's files can no longer change; the install script refuses a binary built by another workflow.
 
@@ -750,7 +753,7 @@ Written for Multipass, the case with the most to build. F1 chose Docker Sandboxe
 - [ ] The proxy and its keychain entries under the CLI's account (F0), kept running in its disconnected session ([Isolation](#isolation), D13); the firewall rule set from an admin account; LLMNR, NetBIOS and mDNS off and WPAD auto-detection off on my machine.
 - [ ] The proxy, as [The proxy](#the-proxy) describes: started and stopped with the sandbox, and by `start` after a reboot of my machine; listening only on the VM's interface; credentials added on their hosts only, every login sent from inside stripped; headers on reads capped in total size and checked against the forbidden values, allow-lists on the identities' hosts, the agents' providers and `network.write` (D15), other headers dropped there; addresses of my side refused, named or resolved, my public IPv4 (looked up at `start` and on change) and my IPv6 prefixes included, an IPv4 inside an IPv6 address checked as itself; plain HTTP handled too; every write and URL checked against the forbidden values, each entry's services exempt, a hit stopping the sandbox's traffic until `resume`; the destination fixed when the connection opens, the TLS server name and each request's host matched to it; requests rebuilt, upgrades and bodies refused off the write list, headers capped; only its own sandbox accepted; the self-test's reserved name answered by the proxy itself; a metadata-only log, with paths on the identities' hosts; stopped first by `destroy`, which collects its log.
 - [ ] The proxy's speed: leaf certificates (ECDSA) made once per host and cached; connections to servers reused; streamed responses (server-sent events, chunked) passed on as they arrive, never held until the end; the headers that keep downloads compressed and resumable (`Accept-Encoding`, `Range`, `If-None-Match`, `If-Modified-Since`) kept by the header rules.
-- [ ] The restricted network ([Network](#network)): the rule on my machine that leaves the VM only the proxy's port, IPv6 included; reads anywhere, with their caps; writes only to the write identities' hosts, the agents' providers and `network.write` (`git`'s fetch only, unless `any: true`); `resume` in the CLI.
+- [ ] The restricted network ([Network](#network)): the rule on my machine that leaves the VM only the proxy's port, IPv6 included; reads anywhere, with their caps; writes only to the write identities' hosts, the agents' providers and `network.write` (`git`'s fetch only, unless `any: true`); `resume` in the CLI; `create` refuses a `network.write` entry that names a host of an identity or of an agent's provider, or one of my side.
 - [ ] The refusals of the done criteria below as automated tests against fake upstreams, run in CI on every pull request; fuzz targets for address parsing (IPv4 inside IPv6 included) and the forbidden-values decoding. DNS answered inside the VM with made-up addresses; `network.mode: open` as the exception, in the proxy only: the runtime's rules and the block on my side kept.
 
 **Done when**, from a sandbox:
@@ -939,9 +942,9 @@ Comes once a cluster of mine exists; tracked here so the design is ready.
 ## Open points
 
 - Whether the proxy can confine the Claude login to Claude Code's own work and remote control (F2), which decides whether the sandboxes keep the organization account (D14).
-- OVH: IAM actions available for read-only access to the VPS and domains, and the Terraform provider's support for service accounts and placeholders (I2).
+- OVH (I2): whether its Terraform provider accepts placeholders while the proxy adds the token. Answered on 2026-12-24 from OVH's docs and API description: a policy can name a service account and allow read actions one by one (35 on the VPS, 36 on domains and zones), so the snapshot download (`vps:apiovh:snapshot/download/get`) and the transfer code (`domain:apiovh:authInfo/get`) can be left out; the provider takes a service account's id and secret, or a token, and tokens last about an hour.
 - Whether `terraform plan` can run in a sandbox without a state that holds secrets (I1, I2).
-- Docker Sandboxes: whether a new version of `sbx` fixes what F1 works around (`/dev/kmsg` for k3d, the link in the temporary folder, [ADR 0001](adr/0001-runtime.md)).
+- Docker Sandboxes: whether a new version of `sbx` fixes what F1 works around (`/dev/kmsg` for k3d, the link in the temporary folder, [ADR 0001](adr/0001-runtime.md)). On 2026-12-24, 0.57.0 is still the latest and both issues are open.
 - The runtime on macOS and Linux: untested by me; CI or contributors.
 - With Multipass, a rule on my machine that leaves the VM only the proxy's port, on each OS (F1).
 - Tools that pin certificates or refuse a placeholder credential (M1, I1 to I3).
@@ -952,6 +955,5 @@ Comes once a cluster of mine exists; tracked here so the design is ready.
 - The Claude login: its revocation, and whether the proxy can hold it (F2).
 - Which of Claude Code's telemetry and error-reporting calls remote control needs, their hosts and the client key they carry, and whether the proxy can refuse the rest without breaking it (F2).
 - What Claude runs on Anthropic's side: connectors, web tools, cloud sessions (F2); whether the proxy can refuse cloud sessions by path, and whether a personal account can turn them off (a question for Anthropic's support, F2).
-- Immutable releases for a personal account's repo on GitHub Free, and checking an attestation with no login of mine (F5).
-- Whether a personal GitHub account's log of the bot's own actions can be read through the API (M4).
+- Whether a personal GitHub account's log of the bot's own actions can be read through the API (M4): on 2026-12-24, GitHub's docs only describe its page on the website, so the proxy's log is the record unless M4 finds otherwise.
 - Possible link with OWASP's Agent Control Standard (ACS, its coding agents group).

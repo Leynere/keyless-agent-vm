@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "identities.ovh: read only (I2)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["access"],
+  "properties": {
+    "access": { "const": "read" }
+  }
+}

@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=../schema/settings.schema.json
+# The CLI's own settings, to copy to settings.yaml in your configs folder. Every value here is an example;
+# on Windows, the paths start with a drive, such as C:/kavm/configs.
+version: 1
+ageRecipient: age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
+valuesList: /srv/kavm/configs/values.txt
+folders:
+  configs: /srv/kavm/configs
+  inbox: /srv/kavm/inbox
+  handover: /srv/kavm/handover
+  quarantine: /srv/kavm/quarantine

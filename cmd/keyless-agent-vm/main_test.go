@@ -1,0 +1,46 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestRun(t *testing.T) {
+	good, err := os.ReadFile("../../examples/dev.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	dev, other := filepath.Join(dir, "dev.yaml"), filepath.Join(dir, "other.yaml")
+	for _, p := range []string{dev, other} {
+		if err := os.WriteFile(p, good, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		args     []string
+		out, err string
+	}{
+		{[]string{"check", dev}, "dev.yaml: ok", ""},
+		{[]string{"check", other, dev}, "dev.yaml: ok", "same name"},
+		{[]string{"check", filepath.Join(dir, "none.yaml")}, "", "none.yaml"},
+		{[]string{"check"}, "", "usage"},
+		{[]string{"create", "dev"}, "", "usage"},
+		{nil, "", "usage"},
+	} {
+		var out strings.Builder
+		err := run(c.args, &out)
+		if (err == nil) != (c.err == "") || (err != nil && !strings.Contains(err.Error(), c.err)) {
+			t.Errorf("%v: error %v, want %q", c.args, err, c.err)
+		}
+		if !strings.Contains(out.String(), c.out) {
+			t.Errorf("%v: printed %q, want %q", c.args, out.String(), c.out)
+		}
+	}
+	var out strings.Builder
+	if err := run([]string{"version"}, &out); err != nil || strings.TrimSpace(out.String()) == "" {
+		t.Errorf("version: %q, %v", out.String(), err)
+	}
+}

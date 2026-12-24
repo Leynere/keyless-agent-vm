@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sandbox config: <name>.yaml in the configs folder",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "name", "runtime", "resources", "agents", "lifetime"],
+  "properties": {
+    "version": { "const": 1 },
+    "name": {
+      "description": "The sandbox's name, the same as the file's. Used in branch names and in what is created outside the VM.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+      "maxLength": 32,
+      "not": { "description": "Names that Windows keeps for devices, and the one of the CLI's own settings.yaml.", "pattern": "^(settings|con|prn|aux|nul|com[0-9]|lpt[0-9])$" }
+    },
+    "runtime": { "enum": ["docker-sandboxes"] },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cpus", "memory", "disk"],
+      "properties": {
+        "cpus": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "memory": { "$ref": "#/$defs/size" },
+        "disk": { "$ref": "#/$defs/size" }
+      }
+    },
+    "agents": {
+      "description": "Only these are installed.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "claude-code": { "$ref": "agents/claude-code.schema.json" }
+      }
+    },
+    "instructions": {
+      "description": "A file on my machine: rules put at the top of every agent's user instructions.",
+      "$ref": "#/$defs/path"
+    },
+    "lifetime": {
+      "description": "In days. The identities expire after it; each start renews them.",
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,2}d$"
+    },
+    "network": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "enum": ["restricted", "open"], "default": "restricted" },
+        "unreadable": {
+          "description": "allow lets through uploads that the forbidden-values check cannot read.",
+          "enum": ["refuse", "allow"],
+          "default": "refuse"
+        },
+        "write": {
+          "description": "Other hosts that take a write: git's fetch only, unless any is true.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["host"],
+            "properties": {
+              "host": { "$ref": "#/$defs/host" },
+              "any": {
+                "description": "true lets POST and DELETE through, for a remote MCP server with no login: a way out.",
+                "type": "boolean",
+                "default": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "identities": {
+      "description": "Held by the proxy, never in the VM.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "github": { "$ref": "identities/github.schema.json" },
+        "cloudflare": { "$ref": "identities/cloudflare.schema.json" },
+        "ovh": { "$ref": "identities/ovh.schema.json" },
+        "kubernetes": { "$ref": "identities/kubernetes.schema.json" },
+        "state": { "$ref": "identities/state.schema.json" }
+      }
+    }
+  },
+  "$defs": {
+    "size": { "type": "string", "pattern": "^[1-9][0-9]{0,3}G$" },
+    "path": { "type": "string", "minLength": 1, "maxLength": 1024 },
+    "host": {
+      "description": "A full host name in lower case: no wildcard, no port, no address.",
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$"
+    }
+  }
+}
