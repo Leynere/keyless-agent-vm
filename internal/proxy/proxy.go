@@ -69,6 +69,7 @@ type Proxy struct {
 	held   *budget       // by the bodies being checked or sent
 	flying chan struct{} // the requests and tunnels at work at one time
 	checks chan struct{} // the heads and bodies checked at one time: a crafted one takes a processor for a while
+	wait   time.Duration // halfTime, but in the tests
 
 	mu      sync.Mutex
 	stopped bool
@@ -88,7 +89,7 @@ func New(c Config) (*Proxy, error) {
 		Config: c, stopped: c.Stopped,
 		tunnels: &tunnels{ready: make(chan net.Conn), closed: make(chan struct{})},
 		held:    &budget{left: 4 * c.MaxBody, freed: make(chan struct{})},
-		flying:  make(chan struct{}, maxFlying), checks: make(chan struct{}, max(1, runtime.NumCPU()/4)),
+		flying:  make(chan struct{}, maxFlying), checks: make(chan struct{}, max(1, runtime.NumCPU()/4)), wait: halfTime,
 	}
 	p.running, p.cut = context.WithCancel(context.Background())
 	dialer := &net.Dialer{Timeout: 15 * time.Second}
@@ -323,7 +324,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	case whole:
 		p.Log.Info("passed", "host", p.shown(host), "port", port, "method", "CONNECT", "status", http.StatusOK)
 		start := time.Now()
-		sent, received := pass(ctx, client, server, halfTime)
+		sent, received := pass(ctx, client, server, p.wait)
 		end()
 		p.Log.Info("ended", "host", p.shown(host), "port", port, "method", "CONNECT", "sent_bytes", sent, "received_bytes", received, "open_ms", time.Since(start).Milliseconds())
 	default:
@@ -389,6 +390,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host strin
 		return
 	}
 	defer end()
+	answer.ctx, answer.end, answer.wait = ctx, end, p.wait
 	if host == TestHost {
 		p.selfTest(answer, r)
 		return
@@ -429,11 +431,10 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host strin
 		return
 	}
 	line = append(line, "held_ms", time.Since(start).Milliseconds())
-	sent := &meter{ReadCloser: r.Body} // the length a client gives is not always there
-	r.Body = sent
+	r.Body = &meter{r.Body, &answer.sent} // the length a client gives is not always there
 	// A stop, or a server that ends too soon, breaks the answer with a panic: it is the end of the request, logged too.
 	defer func() {
-		line = append(line, "sent_bytes", sent.bytes.Load(), "status", answer.status, "received_bytes", answer.bytes)
+		line = append(line, "sent_bytes", answer.sent.Load(), "status", answer.status, "received_bytes", answer.bytes.Load())
 		if answer.cause != nil {
 			p.Log.Info("failed", append(line, "why", p.shown(answer.cause.Error()))...)
 			return

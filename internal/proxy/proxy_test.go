@@ -1083,6 +1083,95 @@ func TestSizesInLog(t *testing.T) {
 	}
 }
 
+// A plain HTTP connection that its server upgrades is counted like a tunnel, and ends like one.
+func TestUpgraded(t *testing.T) {
+	const size = 100_000
+	for name, c := range map[string]struct {
+		client, server func(net.Conn) // what each does once upgraded, before it goes silent
+		sent, received int
+		ahead          string // sent with the request
+	}{
+		"both ways": {
+			func(c net.Conn) {
+				_, _ = io.WriteString(c, strings.Repeat("a", size))
+				_, _ = io.CopyN(io.Discard, c, 3)
+				shut(c)
+			},
+			func(c net.Conn) {
+				_, _ = io.CopyN(io.Discard, c, size)
+				_, _ = io.WriteString(c, "end")
+				_, _ = io.Copy(io.Discard, c)
+				shut(c)
+			}, size, 3, "",
+		},
+		"a server that is done": {func(net.Conn) {}, func(c net.Conn) { _, _ = io.WriteString(c, "end"); shut(c) }, 0, 3, ""},
+		"a client that is done": {func(c net.Conn) { _, _ = io.WriteString(c, "end"); _ = c.(*net.TCPConn).CloseWrite() }, func(net.Conn) {}, 3, 0, ""},
+		"a late answer": {
+			func(c net.Conn) { _ = c.(*net.TCPConn).CloseWrite() },
+			func(c net.Conn) {
+				_, _ = io.Copy(io.Discard, c)
+				time.Sleep(100 * time.Millisecond)
+				_, _ = io.WriteString(c, "end")
+				shut(c)
+			}, 5, 3, "ahead",
+		},
+		"a client that went off": {func(c net.Conn) { shut(c) }, func(net.Conn) {}, 0, 0, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLab(t, func(c *Config) { c.Open = true })
+			l.wait = 300 * time.Millisecond
+			l.connect = func(context.Context, netip.AddrPort) (net.Conn, error) {
+				near, far := pair(t)
+				go func() {
+					if _, err := http.ReadRequest(bufio.NewReader(far)); err != nil {
+						return
+					}
+					_, _ = io.WriteString(far, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: made-up\r\n\r\n")
+					c.server(far)
+				}()
+				return near, nil
+			}
+			client, status := l.raw("GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: made-up\r\nAUTH\r\n\r\n" + c.ahead)
+			if status != http.StatusSwitchingProtocols {
+				t.Fatalf("not upgraded: %d", status)
+			}
+			c.client(client)
+			want := fmt.Sprintf(`"sent_bytes":%d,"status":101,"received_bytes":%d}`, c.sent, c.received)
+			for wait := time.Now().Add(5 * time.Second); !strings.Contains(l.log.String(), want) && time.Now().Before(wait); {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if out := l.log.String(); !strings.Contains(out, want) {
+				t.Errorf("no %s in the log: %s", want, out)
+			}
+			if len(l.flying) != 0 {
+				t.Error("its place is not given back")
+			}
+		})
+	}
+	// A stop ends it at once, also when its server is done.
+	l := newLab(t, func(c *Config) { c.Open = true })
+	l.connect = func(context.Context, netip.AddrPort) (net.Conn, error) {
+		near, far := pair(t)
+		go func() {
+			_, _ = http.ReadRequest(bufio.NewReader(far))
+			_, _ = io.WriteString(far, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: made-up\r\n\r\n")
+			shut(far)
+		}()
+		return near, nil
+	}
+	client, status := l.raw("GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: made-up\r\nAUTH\r\n\r\n")
+	if _, err := io.ReadAll(client); status != http.StatusSwitchingProtocols || err != nil { // the server's end
+		t.Fatalf("%d, %v", status, err)
+	}
+	l.stop(&values.Found{Line: 1})
+	for wait := time.Now().Add(5 * time.Second); len(l.flying) > 0 && time.Now().Before(wait); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(l.flying) > 0 {
+		t.Error("an upgraded connection outlives a stop")
+	}
+}
+
 // Once a stop has returned, everything that had begun is over: not a moment later.
 func TestStopIsImmediate(t *testing.T) {
 	l := newLab(t, func(c *Config) { c.OnStop = nil })

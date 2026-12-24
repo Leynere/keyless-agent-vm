@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -156,12 +157,16 @@ func (b *budget) give(n int64) {
 	b.freed = make(chan struct{})
 }
 
-// counter remembers what an answer was, for the log.
+// counter remembers what an exchange was, for the log.
 type counter struct {
 	http.ResponseWriter
-	status int
-	bytes  int64
-	cause  error // why there was no answer: not for the sandbox
+	status      int
+	sent, bytes atomic.Int64 // from the client, and of the answer: a copy can still be at work when the request ends
+	cause       error        // why there was no answer: not for the sandbox
+
+	ctx  context.Context    // of the request
+	end  context.CancelFunc // of ctx
+	wait time.Duration      // without a byte, in an upgraded connection with one side done
 }
 
 func (c *counter) WriteHeader(status int) {
@@ -176,17 +181,71 @@ func (c *counter) Write(b []byte) (int, error) {
 		c.status = http.StatusOK
 	}
 	n, err := c.ResponseWriter.Write(b)
-	c.bytes += int64(n)
+	c.bytes.Add(int64(n))
 	return n, err
 }
 
 // Unwrap lets the server flush each piece of an answer.
 func (c *counter) Unwrap() http.ResponseWriter { return c.ResponseWriter }
 
+// Hijack gives the client's connection to Go's proxy, which copies both ways after a server's 101 (network.mode: open).
+func (c *counter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	client, buffered, err := http.NewResponseController(c.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	c.status = http.StatusSwitchingProtocols
+	// What came ahead, then the connection itself: at its end, the server's reader would cancel the request, and the answer.
+	ahead, _ := buffered.Peek(buffered.Reader.Buffered())
+	read := bufio.NewReader(io.MultiReader(bytes.NewReader(bytes.Clone(ahead)), client))
+	u := &upgraded{hijacked: hijacked{Conn: client, read: read}, counter: c, silent: time.AfterFunc(c.wait, c.end)}
+	u.silent.Stop() // until one side is done
+	context.AfterFunc(c.ctx, func() { u.silent.Stop(); shut(u) })
+	return u, buffered, nil
+}
+
+// upgraded is the client's side of a connection that is no longer HTTP. Its bytes are counted. Once one side is done, the
+// other may stay silent for wait only: the end of the request then closes both.
+type upgraded struct {
+	hijacked
+	counter *counter
+	half    atomic.Bool // one side is done
+	silent  *time.Timer
+}
+
+func (u *upgraded) Read(b []byte) (int, error) {
+	n, err := u.hijacked.Read(b)
+	u.counter.sent.Add(int64(n))
+	u.passed(err != nil)
+	return n, err
+}
+
+func (u *upgraded) Write(b []byte) (int, error) {
+	n, err := u.hijacked.Write(b)
+	u.counter.bytes.Add(int64(n))
+	u.passed(false)
+	return n, err
+}
+
+// CloseWrite is called when the server is done.
+func (u *upgraded) CloseWrite() error {
+	u.passed(true)
+	return u.hijacked.CloseWrite()
+}
+
+func (u *upgraded) passed(done bool) {
+	if done {
+		u.half.Store(true)
+	}
+	if u.half.Load() {
+		u.silent.Reset(u.counter.wait)
+	}
+}
+
 // meter counts the bytes of a body as they leave. The transport can still read when the request ends.
 type meter struct {
 	io.ReadCloser
-	bytes atomic.Int64
+	bytes *atomic.Int64
 }
 
 func (m *meter) Read(b []byte) (int, error) {
