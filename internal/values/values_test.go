@@ -256,7 +256,8 @@ func TestBody(t *testing.T) {
 	}{
 		"not text": {"", []byte("\x89PNG\x00")}, "not UTF-8": {"", []byte("caf\xe9")}, "a wrong encoding": {"gzip", []byte("hello")},
 		"an unknown encoding": {"zstd", []byte("hello")}, "too large": {"gzip", squeeze(t, "gzip", strings.Repeat("a", 5000))},
-		"cut": {"gzip", squeeze(t, "gzip", "hello")[:20]},
+		"cut":             {"gzip", squeeze(t, "gzip", "hello")[:20]},
+		"more after gzip": {"gzip", append(squeeze(t, "gzip", "hello"), "more"...)}, "more after deflate": {"deflate", append(squeeze(t, "deflate", "hello"), "more"...)},
 	} {
 		var u *Unreadable
 		if err := l.Body(c.encoding, c.body, 1000, false); !errors.As(err, &u) {

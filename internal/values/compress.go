@@ -14,14 +14,15 @@ func decompress(encoding string, body []byte, limit int64) ([]byte, error) {
 	names := strings.Split(encoding, ",")
 	for i := len(names) - 1; i >= 0; i-- { // the last one named was applied last
 		var r io.Reader
+		packed := bytes.NewReader(body)
 		var err error
 		switch strings.ToLower(strings.TrimSpace(names[i])) {
 		case "", "identity":
 			continue
 		case "gzip", "x-gzip":
-			r, err = gzip.NewReader(bytes.NewReader(body))
+			r, err = gzip.NewReader(packed)
 		case "deflate":
-			r, err = zlib.NewReader(bytes.NewReader(body))
+			r, err = zlib.NewReader(packed)
 		default:
 			return body, &Unreadable{"its Content-Encoding is not one of gzip, deflate and identity"}
 		}
@@ -34,6 +35,8 @@ func decompress(encoding string, body []byte, limit int64) ([]byte, error) {
 			return plain, &Unreadable{"it is not compressed as it says"}
 		case int64(len(plain)) > limit:
 			return plain, &Unreadable{"it is too large once decompressed"}
+		case packed.Len() > 0: // zlib stops at the end of its stream, and says nothing of what follows
+			return plain, &Unreadable{"it holds more than what is compressed"}
 		}
 		body = plain
 	}
