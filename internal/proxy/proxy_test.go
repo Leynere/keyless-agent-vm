@@ -161,6 +161,11 @@ func newLab(t *testing.T, change func(*Config)) *lab {
 	return l
 }
 
+// trust makes the proxy trust other authorities than the system's, for the tests' servers.
+func (p *Proxy) trust(roots *x509.CertPool) {
+	p.forward.Transport.(*http.Transport).TLSClientConfig.RootCAs = roots
+}
+
 func (l *lab) clientOf(password string, http2 bool) *http.Client {
 	at := &url.URL{Scheme: "http", Host: l.addr, User: url.UserPassword("sandbox", password)}
 	transport := &http.Transport{Proxy: http.ProxyURL(at), TLSClientConfig: &tls.Config{RootCAs: l.roots}, ForceAttemptHTTP2: http2, DisableCompression: true}

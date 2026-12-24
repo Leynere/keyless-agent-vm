@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
@@ -92,6 +91,7 @@ func New(c Config) (*Proxy, error) {
 	p.connect = func(ctx context.Context, to netip.AddrPort) (net.Conn, error) {
 		return dialer.DialContext(ctx, "tcp", to.String())
 	}
+	quiet := slog.NewLogLogger(slog.DiscardHandler, slog.LevelError) // its lines hold URLs
 	p.forward = &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) { r.Out.URL.RawQuery = r.In.URL.RawQuery }, // sent as it was checked
 		Transport: &http.Transport{
@@ -112,9 +112,8 @@ func New(c Config) (*Proxy, error) {
 			}
 			refuse(w, r, http.StatusBadGateway, forSandbox(err))
 		},
-		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError), // its lines hold URLs
+		ErrorLog: quiet,
 	}
-	quiet := slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)
 	p.outer = &http.Server{Handler: http.HandlerFunc(p.serveOuter), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute, MaxHeaderBytes: 16 << 10, ErrorLog: quiet}
 	p.inner = &http.Server{
 		HTTP2:   &http.HTTP2Config{MaxConcurrentStreams: 32},
@@ -271,7 +270,7 @@ func split(hostport string, port uint16) (string, uint16, error) {
 		}
 		host, port = h, uint16(n)
 	}
-	if a, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")); err == nil {
+	if a, err := parseAddr(host); err == nil {
 		return a.Unmap().String(), port, nil
 	}
 	name, err := hostName(host)
@@ -338,7 +337,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 // pass copies both ways until both sides end, one stays silent for wait after the other ended, or the sandbox is stopped.
 func pass(ctx context.Context, client, server net.Conn, wait time.Duration) {
 	defer shut(client)
-	defer server.Close() //nolint:errcheck // the end
+	defer shut(server)
 	defer context.AfterFunc(ctx, func() { shut(client); shut(server) })()
 	var both sync.WaitGroup
 	var half atomic.Bool // one side is done
@@ -556,7 +555,7 @@ func (p *Proxy) holdBody(w http.ResponseWriter, r *http.Request, encoding string
 	}
 	p.held.give(size - int64(len(body)))
 	size = int64(len(body))
-	r.Body, r.ContentLength, r.TransferEncoding = io.NopCloser(bytes.NewReader(body)), int64(len(body)), nil
+	r.Body, r.ContentLength, r.TransferEncoding = io.NopCloser(bytes.NewReader(body)), size, nil
 	done, err := p.turn(r.Context())
 	if err != nil {
 		return give, err
@@ -600,9 +599,4 @@ func (p *Proxy) dialHost(ctx context.Context, host string, port uint16) (net.Con
 		errs = append(errs, err)
 	}
 	return nil, errors.Join(errs...)
-}
-
-// trust makes the proxy trust other authorities than the system's, for the tests' servers.
-func (p *Proxy) trust(roots *x509.CertPool) {
-	p.forward.Transport.(*http.Transport).TLSClientConfig.RootCAs = roots
 }

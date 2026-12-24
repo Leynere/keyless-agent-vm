@@ -92,7 +92,7 @@ var label = regexp.MustCompile(`^[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?$`)
 // these and never looks the name up again: a second answer could differ from the one checked here. When one address of a
 // name is refused, the name is.
 func (s Side) Resolve(ctx context.Context, r Resolver, host string) ([]netip.Addr, error) {
-	if a, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")); err == nil {
+	if a, err := parseAddr(host); err == nil {
 		if err := s.Refused(a); err != nil {
 			return nil, refusal{fmt.Errorf("%s: %w", a, err)}
 		}
@@ -116,6 +116,11 @@ func (s Side) Resolve(ctx context.Context, r Resolver, host string) ([]netip.Add
 		addrs[i] = a.Unmap()
 	}
 	return addrs, nil
+}
+
+// parseAddr reads a host that is an address, in the brackets of a URL or not.
+func parseAddr(host string) (netip.Addr, error) {
+	return netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"))
 }
 
 // hostName gives the one spelling of a host name, or refuses what is not one.
