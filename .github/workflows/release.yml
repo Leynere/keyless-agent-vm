@@ -1,0 +1,86 @@
+# Builds, attests and publishes the binaries of a v* tag, which only I can create, once I approve the run. Nothing of the
+# repo runs here: no mise, no task, no go generate, no test, so an agent's pull request cannot act with this job's rights.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write # the release
+      id-token: write # the attestation's signature
+      attestations: write # the attestation's record
+    env:
+      GOFLAGS: -mod=readonly
+      GOWORK: "off"
+      GOTOOLCHAIN: local
+      CGO_ENABLED: "0"
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::the tag is not vX.Y.Z"; exit 1; }
+          git merge-base --is-ancestor HEAD origin/main || { echo "::error::the tagged commit is not on main"; exit 1; }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Build
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release"
+          mkdir "$out"
+          for target in windows/amd64/.exe linux/amd64/ darwin/arm64/; do
+            IFS=/ read -r os arch ext <<<"$target"
+            file="$out/keyless-agent-vm_${os}_${arch}${ext}"
+            GOOS="$os" GOARCH="$arch" go build -trimpath -o "$file" ./cmd/keyless-agent-vm
+            # Go writes the tag in the binary when the checkout is clean: read, not run.
+            info="$(go version -m "$file")"
+            grep -qP "^\tmod\tgithub.com/Leynere/keyless-agent-vm\t\Q$TAG\E\t" <<<"$info" \
+              || { echo "::error::$file does not hold the version $TAG"; exit 1; }
+          done
+      - name: Attest
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release/*
+      - name: Check the attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          # As the install script will: a release that it would refuse could not be repaired once published.
+          for file in "$RUNNER_TEMP"/release/*; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --bundle "$BUNDLE" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "refs/tags/$TAG" --deny-self-hosted-runners
+          done
+          # Goes with the files: checking them then needs no GitHub login.
+          cp "$BUNDLE" "$RUNNER_TEMP/release/attestation.jsonl"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        # One command: gh makes a draft, attaches the files, then publishes that same draft. If a file fails, nothing is
+        # published, and running the job again makes a new draft.
+        run: >-
+          gh release create "$TAG" --verify-tag --title "$TAG"
+          --notes "Built and attested by the release workflow from the tag $TAG."
+          "$RUNNER_TEMP"/release/*
