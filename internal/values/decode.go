@@ -19,12 +19,9 @@ func unpercent(b []byte) []byte {
 	out, changed := make([]byte, 0, len(b)), false
 	for i := 0; i < len(b); i++ {
 		if b[i] != '%' { // on to the next one, all at once
-			next := bytes.IndexByte(b[i:], '%')
-			if next < 0 {
-				next = len(b) - i
-			}
-			out = append(out, b[i:i+next]...)
-			i += next - 1
+			plain, _, _ := bytes.Cut(b[i:], []byte{'%'})
+			out = append(out, plain...)
+			i += len(plain) - 1
 			continue
 		}
 		if c, ok := hex(b, i+1, 2); ok {
@@ -59,12 +56,9 @@ func unescape(b []byte) []byte {
 	out := make([]byte, 0, len(b))
 	for i := 0; i < len(b); i++ {
 		if b[i] != '\\' { // on to the next one, all at once
-			next := bytes.IndexByte(b[i:], '\\')
-			if next < 0 {
-				next = len(b) - i
-			}
-			out = append(out, b[i:i+next]...)
-			i += next - 1
+			plain, _, _ := bytes.Cut(b[i:], []byte{'\\'})
+			out = append(out, plain...)
+			i += len(plain) - 1
 			continue
 		}
 		if i+1 == len(b) {
