@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"filippo.io/age"
 
@@ -34,6 +35,8 @@ type fake struct {
 	budget  int    // calls left before the CLI is killed; negative for no limit
 	archive []byte // on Windows, or to be hostile, what a tar answers
 	failed  error  // and how it ends
+	hangs   bool   // commands never end by themselves
+	onRun   func(script string)
 }
 
 func (f *fake) call(name string) error {
@@ -105,6 +108,13 @@ func (f *fake) Run(ctx context.Context, vm string, in io.Reader, out io.Writer, 
 	}
 	if f.vms[vm] != runtime.Running {
 		return errors.New("the VM is not running")
+	}
+	if f.hangs {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if f.onRun != nil {
+		f.onRun(command[2])
 	}
 	script, args := command[2], command[min(4, len(command)):]
 	if f.archive != nil && (script == send || script == transcripts) {
@@ -184,6 +194,7 @@ func newLab(t *testing.T) *lab {
 			return nil
 		}},
 	}
+	l.Patience.Check, l.Patience.Collect = time.Minute, time.Minute
 	l.config(t, "dev", 2)
 	return l
 }
@@ -209,17 +220,17 @@ func (l *lab) home(t *testing.T) string {
 	return filepath.Join(l.root, f.VM())
 }
 
-func (l *lab) token(t *testing.T, id string) {
+func (l *lab) token(t *testing.T) {
 	t.Helper()
 	f, err := manifest.Open(l.Dir, "dev")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if err := f.Add("token", id); err != nil {
+	if err := f.Add("token", "1"); err != nil {
 		t.Fatal(err)
 	}
-	l.tokens[id] = true
+	l.tokens["1"] = true
 }
 
 func (l *lab) quarantine(t *testing.T) []string {
@@ -253,7 +264,7 @@ func TestCycle(t *testing.T) {
 	if got, err := l.List(ctx); err != nil || len(got) != 2 || got[0].State != "stopped" || got[1].State != "running" || got[0].Left != nil {
 		t.Errorf("%+v, %v", got, err)
 	}
-	l.token(t, "1")
+	l.token(t)
 	if err := l.Destroy(ctx, "dev", false); err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +352,7 @@ func TestKilled(t *testing.T) {
 		l.budget = step
 		err := l.Manager.Create(ctx, "dev")
 		if err == nil {
-			l.token(t, "1")
+			l.token(t)
 			err = l.Destroy(ctx, "dev", false)
 		}
 		if err == nil {
@@ -360,7 +371,7 @@ func TestKilled(t *testing.T) {
 		if len(l.vms) > 0 || len(l.tokens) > 0 {
 			t.Errorf("step %d (%v): left %v, %v", step, l.calls, l.vms, l.tokens)
 		}
-		if n := len(l.quarantine(t)); n > 1 {
+		if n := len(l.quarantine(t)); n > 2 { // once more if killed just after
 			t.Errorf("step %d: collected %d times", step, n)
 		}
 	}
@@ -374,7 +385,7 @@ func TestDestroyKeeps(t *testing.T) {
 		if err := l.Manager.Create(ctx, "dev"); err != nil {
 			t.Fatal(err)
 		}
-		l.token(t, "1")
+		l.token(t)
 		return l
 	}
 	for name, breaks := range map[string]func(*lab){
@@ -400,7 +411,7 @@ func TestDestroyKeeps(t *testing.T) {
 		if name != "a quarantine that is a file" && len(l.quarantine(t)) > 0 {
 			t.Errorf("%s: %v", name, l.quarantine(t))
 		}
-		if err := l.Destroy(ctx, "dev", true); err != nil || len(l.vms) > 0 || len(l.tokens) > 0 || len(l.warned) != 1 {
+		if err := l.Destroy(ctx, "dev", true); err != nil || len(l.vms) > 0 || len(l.tokens) > 0 || len(l.warned) == 0 {
 			t.Errorf("%s, forced: %v, %v, %v", name, err, l.vms, l.warned)
 		}
 	}
@@ -445,6 +456,13 @@ func TestListStrays(t *testing.T) {
 	got, err := l.List(t.Context())
 	if err == nil || len(got) != 1 || got[0].VM != "kav-old-1" || got[0].Name != "" {
 		t.Errorf("%+v, %v", got, err)
+	}
+	if err := l.Manager.Create(t.Context(), "dev"); err != nil {
+		t.Fatal(err)
+	}
+	l.fail = "states"
+	if got, err := l.List(t.Context()); err == nil || len(got) != 1 || got[0].State != "unknown" {
+		t.Errorf("a runtime that does not answer: %+v, %v", got, err)
 	}
 }
 
@@ -493,6 +511,103 @@ func TestCopies(t *testing.T) {
 	}
 }
 
+// A VM that never answers does not keep itself alive.
+func TestHangs(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	l.hangs = true
+	l.Patience.Check, l.Patience.Collect = 20*time.Millisecond, 20*time.Millisecond
+	if err := l.Destroy(ctx, "dev", false); err == nil || len(l.vms) != 1 {
+		t.Errorf("%v", err)
+	}
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := l.Destroy(stopped, "dev", true); err == nil || len(l.vms) != 1 {
+		t.Errorf("a command that was interrupted goes on to delete: %v", err)
+	}
+	if err := l.Destroy(ctx, "dev", true); err != nil || len(l.vms) != 0 {
+		t.Errorf("%v", err)
+	}
+}
+
+// Between what destroy looked at and the end of the VM, nothing happens in it unseen.
+func TestWorkAfterDestroyBegan(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	l.token(t)
+	l.fail = "revoke"
+	if err := l.Destroy(ctx, "dev", false); err == nil {
+		t.Fatal("a token that is not revoked is forgotten")
+	}
+	vm := filepath.Base(l.home(t))
+	if l.vms[vm] != runtime.Stopped {
+		t.Errorf("the VM is %s while its destroy waits", l.vms[vm])
+	}
+	checks := 0
+	l.onRun = func(script string) {
+		if script == unpushed {
+			checks++
+		}
+	}
+	l.vms[vm] = runtime.Running // started again, by the runtime or by hand
+	if err := l.Destroy(ctx, "dev", false); err == nil || checks == 0 {
+		t.Errorf("a VM that ran since is not looked at again: %v", err)
+	}
+	checks, l.fail = 0, ""
+	if err := l.Destroy(ctx, "dev", false); err != nil || checks != 0 || len(l.vms) > 0 {
+		t.Errorf("%v, %d", err, checks)
+	}
+}
+
+// A start that was killed leaves a VM that nobody has checked.
+func TestUnchecked(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := errors.Join(l.Manager.Create(ctx, "dev"), l.Manager.Stop(ctx, "dev")); err != nil {
+		t.Fatal(err)
+	}
+	l.budget = 2 // check, start
+	if err := l.Manager.Start(ctx, "dev"); !errors.Is(err, errKilled) {
+		t.Fatal(err)
+	}
+	l.budget = -1
+	l.vms[filepath.Base(l.home(t))] = runtime.Running
+	if _, err := l.CopyOut(ctx, "dev", "x"); err == nil || l.Manager.Terminal(ctx, "dev") == nil {
+		t.Error("it is used all the same")
+	}
+	if err := errors.Join(l.Manager.Start(ctx, "dev"), l.Manager.Terminal(ctx, "dev")); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestSweep(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	f, err := manifest.Look(l.Dir, "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := l.Settings.Folders.Quarantine
+	write(t, filepath.Join(q, "dev-"+f.ID+"-cp-1.part", "a"), "x")
+	write(t, filepath.Join(q, "dev-"+f.ID+"-cp-1", "b"), "x")
+	write(t, filepath.Join(q, "dev-0-cp-1.part", "c"), "x") // of another sandbox
+	if err := l.Destroy(ctx, "dev", true); err != nil {
+		t.Fatal(err)
+	}
+	var left []string
+	for _, path := range l.quarantine(t) {
+		left = append(left, filepath.Base(path))
+	}
+	if !slices.Contains(left, "b") || !slices.Contains(left, "c") || slices.Contains(left, "a") {
+		t.Errorf("%v", left)
+	}
+}
+
 // The scripts, run for real.
 func TestScripts(t *testing.T) {
 	if goruntime.GOOS == "windows" {
@@ -535,6 +650,23 @@ func TestScripts(t *testing.T) {
 	check("")
 	in(`git init -q "$HOME/work/empty"`)
 	check("")
+	in(clone + "git config status.showUntrackedFiles no; touch new")
+	check("changes not committed")
+	in(clone + "rm new; git tag -a -m x fetched HEAD; git push -q --tags origin 2>/dev/null")
+	check("")
+	in(clone + "git checkout -q --detach; git commit -q --allow-empty -m w; git tag mine; git checkout -q -")
+	check("tagged commits not pushed")
+	in(clone + "git tag -d mine >/dev/null; git checkout -q other; git commit -q --allow-empty -m v; git checkout -q -; echo 0123 > .git/refs/heads/broken")
+	check("cannot be read by git")
+	in(clone + "rm .git/refs/heads/broken; git push -q --all origin 2>/dev/null")
+	check("")
+	// Tags that the remote has outside its branches are not work of here.
+	in(`git clone -q "$HOME/remote" "$HOME/other"; cd "$HOME/other"; git checkout -q --detach; git commit -q --allow-empty -m r; git tag release; git push -q --tags origin 2>/dev/null; ` + clone + "git fetch -q --tags")
+	check("")
+	in(`git clone -q --bare "$HOME/remote" "$HOME/work/bare"`)
+	check("./bare: a bare repository")
+	in(`rm -rf "$HOME/work/bare"`)
+	check("")
 	in(`mkdir -p "$HOME/work/$(printf 'x\033[2Jy')"; cd "$HOME/work/x"*; git init -q; touch new`)
 	if err := l.unpushed(ctx, vm); err == nil || strings.ContainsRune(err.Error(), 0x1b) {
 		t.Errorf("%q", err)
@@ -552,6 +684,17 @@ func TestScripts(t *testing.T) {
 	}
 	if files := l.quarantine(t); len(files) != 2 {
 		t.Errorf("collected: %v", files)
+	}
+	in(`mv "$HOME/.claude/projects" "$HOME/elsewhere"; ln -s "$HOME/elsewhere" "$HOME/.claude/projects"`)
+	if err := l.collect(ctx, f); err == nil {
+		t.Error("transcripts behind a link are missed without a word")
+	}
+	in(`rm "$HOME/.claude/projects"; mv "$HOME/elsewhere" "$HOME/.claude/projects"`)
+	if err := l.Run(ctx, vm, strings.NewReader("cut"), io.Discard, "sh", "-c", receive, "sh", "f", "11"); err == nil {
+		t.Error("a file cut on its way is accepted")
+	}
+	if left, _ := os.ReadDir(filepath.Join(home, "inbox")); len(left) > 0 {
+		t.Errorf("left in the inbox: %v", left)
 	}
 	for _, path := range []string{".claude/projects/p/link", "none", ".claude/projects/p"} {
 		if _, err := l.CopyOut(ctx, "dev", path); err == nil {

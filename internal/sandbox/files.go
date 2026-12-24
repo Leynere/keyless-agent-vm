@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -22,37 +23,56 @@ const (
 	// send writes one file or folder as a tar archive.
 	send = `cd "$HOME" && cd -- "$(dirname -- "$1")" && exec tar -cf - -- "./$(basename -- "$1")"`
 
-	// receive writes a file into ~/inbox, whole or not at all.
+	// receive writes a file of so many bytes into ~/inbox, whole or not at all.
 	receive = `set -e
 mkdir -p "$HOME/inbox"
 cd "$HOME/inbox"
+trap 'rm -f -- "./.$1.part"' EXIT
 cat > "./.$1.part"
+[ "$(wc -c < "./.$1.part")" -eq "$2" ]
 mv -f -- "./.$1.part" "./$1"`
 
-	// transcripts writes the regular files of the folders given. tar says 1 for a file that grew meanwhile.
+	// transcripts writes the regular files of the folders given. tar says 1 for a file that grew meanwhile. A folder that
+	// is a link is not the agent's own: its files would be missed without a word.
 	transcripts = `cd "$HOME" || exit 2
-for p in "$@"; do if [ -e "$p" ]; then find "$p" -type f -print0 || exit 2; fi; done > "/tmp/kav-list.$$" || exit 2
-tar -cf - --null --no-recursion -T "/tmp/kav-list.$$"
-s=$?
-rm -f "/tmp/kav-list.$$"
-[ "$s" -le 1 ]`
+list=$(mktemp) || exit 2
+trap 'rm -f "$list"' EXIT
+for p in "$@"; do
+  if [ -L "$p" ]; then exit 3; fi
+  if [ -e "$p" ]; then find "$p" -type f -print0 >> "$list" || exit 2; fi
+done
+tar -cf - --null --no-recursion -T "$list"
+[ $? -le 1 ]`
 
-	// unpushed gives a line for each clone of ~/work that holds something its remote does not.
+	// unpushed gives a line for each clone of ~/work that holds something its remote does not. A tag counts if its commits
+	// were made here: many remotes have tags outside their branches. It does not see what no clone shows: a folder reached
+	// by a link, the commits of a submodule or of a worktree whose folder was deleted.
 	unpushed = `[ -d "$HOME/work" ] || exit 0
 cd "$HOME/work" || exit 2
 find . -name .git -prune -exec sh -c '
 d=${1%/.git}
+g() { git -C "$d" "$@" 2>/dev/null; }
 w=
-s=$(git -C "$d" status --porcelain 2>&1) || w=", cannot be read by git"
-[ -z "$w" ] && [ -n "$s" ] && w=", changes not committed"
-[ -n "$(git -C "$d" stash list 2>/dev/null)" ] && w="$w, a stash"
-h=$(git -C "$d" rev-parse -q --verify HEAD 2>/dev/null)
-[ -n "$(git -C "$d" rev-list -n 1 $h --branches --not --remotes 2>/dev/null)" ] && w="$w, commits not pushed"
+s=$(g status --porcelain --untracked-files=normal --ignore-submodules=none) || w=", cannot be read by git"
+[ -z "$s" ] || w="$w, changes not committed"
+s=$(g stash list) || w=", cannot be read by git"
+[ -z "$s" ] || w="$w, a stash"
+h=$(g rev-parse -q --verify HEAD)
+s=$(g rev-list -n 1 $h --branches --not --remotes) || w=", cannot be read by git"
+[ -z "$s" ] || w="$w, commits not pushed"
+s=$(g rev-list $h --tags --not --branches --remotes) || w=", cannot be read by git"
+[ -z "$s" ] || s=$( { printf "%s\n" "$s"; g reflog --all --format=%H | sort -u; } | sort | uniq -d | head -n 1)
+[ -z "$s" ] || w="$w, tagged commits not pushed"
 [ -z "$w" ] || printf "%s: %s\n" "$d" "${w#, }"
+' sh {} \; -o -type f -name HEAD -exec sh -c '
+d=${1%/HEAD}
+[ -d "$d/objects" ] && [ -d "$d/refs" ] && printf "%s: a bare repository, not checked\n" "$d"
 ' sh {} \;`
 )
 
 func (m *Manager) unpushed(ctx context.Context, vm string) error {
+	ctx, end := context.WithTimeout(ctx, m.Patience.Check)
+	defer end()
 	var said capped
 	if err := m.Runtime.Run(ctx, vm, nil, &said, "sh", "-c", unpushed); err != nil {
 		return fmt.Errorf("~/work was not checked for unpushed work: %w", err)
@@ -98,9 +118,11 @@ func (m *Manager) CopyIn(ctx context.Context, name, file string) error {
 		return err
 	}
 	defer inbox.Close() //nolint:errcheck // only read
-	if info, err := inbox.Lstat(file); err != nil {
+	info, err := inbox.Lstat(file)
+	if err != nil {
 		return err
-	} else if !info.Mode().IsRegular() {
+	}
+	if !info.Mode().IsRegular() {
 		return fmt.Errorf("%s: only a regular file is copied, no folder and no link", file)
 	}
 	from, err := inbox.Open(file)
@@ -114,7 +136,7 @@ func (m *Manager) CopyIn(ctx context.Context, name, file string) error {
 	if _, err := from.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	if err := m.Runtime.Run(ctx, f.VM(), from, io.Discard, "sh", "-c", receive, "sh", file); err != nil {
+	if err := m.Runtime.Run(ctx, f.VM(), from, io.Discard, "sh", "-c", receive, "sh", file, strconv.FormatInt(info.Size(), 10)); err != nil {
 		return err
 	}
 	return errors.Join(from.Close(), inbox.Remove(file))
@@ -139,12 +161,15 @@ func (m *Manager) work(name string) (*manifest.Manifest, error) {
 	if err := m.Settings.OnDisk(); err != nil {
 		return nil, err
 	}
-	return m.open(name)
+	return m.usable(name)
 }
 
 // pull runs a command that writes a tar archive, and unpacks it into a new folder of the quarantine.
 func (m *Manager) pull(ctx context.Context, f *manifest.Manifest, what string, seal transfer.Seal, command []string) (string, error) {
 	if err := m.Settings.OnDisk(); err != nil {
+		return "", err
+	}
+	if err := m.sweep(f); err != nil {
 		return "", err
 	}
 	to := filepath.Join(m.Settings.Folders.Quarantine, fmt.Sprintf("%s-%s-%s-%s", f.Name, f.ID, what, time.Now().UTC().Format("20060102-150405.000")))
@@ -164,4 +189,19 @@ func (m *Manager) pull(ctx context.Context, f *manifest.Manifest, what string, s
 		return "", err
 	}
 	return to, nil
+}
+
+// sweep deletes what a copy that was killed left in the quarantine. The sandbox is held: no other copy is at work.
+func (m *Manager) sweep(f *manifest.Manifest) error {
+	entries, err := os.ReadDir(m.Settings.Folders.Quarantine)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), f.Name+"-"+f.ID+"-") && strings.HasSuffix(e.Name(), ".part") {
+			errs = append(errs, os.RemoveAll(filepath.Join(m.Settings.Folders.Quarantine, e.Name())))
+		}
+	}
+	return errors.Join(errs...)
 }

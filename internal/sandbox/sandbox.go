@@ -29,7 +29,9 @@ type Manager struct {
 	Undo map[string]func(ctx context.Context, id string) error
 	// Transcripts are the agents' own records, collected by destroy: paths under the home folder of the VM's user.
 	Transcripts []string
-	Warn        func(string)
+	// Patience is how long destroy waits for a VM to answer, which a hostile one may never do.
+	Patience struct{ Check, Collect time.Duration }
+	Warn     func(string)
 }
 
 // Create makes the sandbox of <name>.yaml. When it fails, what it made stays in the manifest, for destroy.
@@ -53,7 +55,7 @@ func (m *Manager) create(ctx context.Context, c *config.Sandbox) error {
 	if err := m.audit(ctx, f.VM()); err != nil {
 		return err
 	}
-	f.Ready = true
+	f.Ready, f.Checked = true, true
 	return f.Save()
 }
 
@@ -92,8 +94,7 @@ func (m *Manager) config(ctx context.Context, name string) (*config.Sandbox, err
 
 // Start starts a stopped sandbox.
 func (m *Manager) Start(ctx context.Context, name string) error {
-	c, err := m.config(ctx, name)
-	if err != nil {
+	if _, err := m.config(ctx, name); err != nil {
 		return err
 	}
 	f, err := m.open(name)
@@ -107,14 +108,24 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 			return err
 		}
 	}
-	return m.start(ctx, f, c)
+	return m.start(ctx, f)
 }
 
-func (m *Manager) start(ctx context.Context, f *manifest.Manifest, _ *config.Sandbox) error {
+func (m *Manager) start(ctx context.Context, f *manifest.Manifest) error {
+	if f.Checked { // if this command dies here, the VM runs and nobody has checked it
+		f.Checked = false
+		if err := f.Save(); err != nil {
+			return err
+		}
+	}
 	if err := m.Runtime.Start(ctx, f.VM()); err != nil {
 		return err
 	}
-	return m.audit(ctx, f.VM())
+	if err := m.audit(ctx, f.VM()); err != nil {
+		return err
+	}
+	f.Checked = true
+	return f.Save()
 }
 
 // Stop stops a sandbox, which keeps its disk.
@@ -140,16 +151,32 @@ func (m *Manager) open(name string) (*manifest.Manifest, error) {
 	return f, nil
 }
 
+// usable gives a sandbox to work in.
+func (m *Manager) usable(name string) (*manifest.Manifest, error) {
+	f, err := m.open(name)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case f.Collected:
+		err = fmt.Errorf("the destroy of %s has begun, and would not see new work: run it again, or start the sandbox to keep it", name)
+	case !f.Checked:
+		err = fmt.Errorf("the sandbox %s has not passed its self-test: start it", name)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 // Terminal opens a terminal in a sandbox, on a command or on its shell. It holds no lock: cp works meanwhile.
 func (m *Manager) Terminal(ctx context.Context, name string, command ...string) error {
-	f, err := m.open(name)
+	f, err := m.usable(name)
 	if err != nil {
 		return err
 	}
 	f.Close()
-	if f.Collected {
-		return fmt.Errorf("the destroy of %s has begun, and would not see new work: run it again, or start the sandbox to keep it", name)
-	}
 	return m.Runtime.Terminal(ctx, f.VM(), command...)
 }
 
@@ -165,16 +192,19 @@ func (m *Manager) Destroy(ctx context.Context, name string, force bool) error {
 }
 
 func (m *Manager) destroy(ctx context.Context, f *manifest.Manifest, force bool) error {
-	if f.Ready && !f.Collected {
+	if f.Ready { // also when it was collected: the VM may have run since
 		if err := m.leave(ctx, f, force); err != nil {
-			if !force || ctx.Err() != nil {
-				return fmt.Errorf("%w\nNothing is deleted. destroy --force goes on without", err)
+			if !force || ctx.Err() != nil { // ctx is the one of whoever runs the command, not of our own patience
+				return fmt.Errorf("%w\nThe VM is kept. destroy --force goes on without", err)
 			}
 			m.Warn(err.Error())
 		}
 		f.Collected = true
 		if err := f.Save(); err != nil {
 			return err
+		}
+		if err := m.sweep(f); err != nil {
+			m.Warn(err.Error())
 		}
 	}
 	for _, r := range slices.Backward(slices.Clone(f.Resources)) {
@@ -195,7 +225,8 @@ func (m *Manager) destroy(ctx context.Context, f *manifest.Manifest, force bool)
 	return nil
 }
 
-// leave checks that no work is lost with the VM, and collects the transcripts.
+// leave checks that no work is lost with the VM, collects the transcripts, and leaves the VM stopped: nothing happens in it
+// between what was looked at and its end.
 func (m *Manager) leave(ctx context.Context, f *manifest.Manifest, force bool) error {
 	states, err := m.Runtime.States(ctx)
 	if err != nil {
@@ -204,10 +235,16 @@ func (m *Manager) leave(ctx context.Context, f *manifest.Manifest, force bool) e
 	switch states[f.VM()] {
 	case runtime.Running:
 	case runtime.Stopped:
-		if err := m.start(ctx, f, nil); err != nil {
+		if f.Collected {
+			return nil
+		}
+		if err := m.start(ctx, f); err != nil {
 			return err
 		}
 	default:
+		if f.Collected {
+			return nil
+		}
 		return errors.New("the VM is gone, and its transcripts with it")
 	}
 	if !force {
@@ -218,7 +255,12 @@ func (m *Manager) leave(ctx context.Context, f *manifest.Manifest, force bool) e
 	if err := m.collect(ctx, f); err != nil {
 		return fmt.Errorf("the transcripts were not collected: %w", err)
 	}
-	return nil
+	if !force { // the agents may have worked meanwhile
+		if err := m.unpushed(ctx, f.VM()); err != nil {
+			return err
+		}
+	}
+	return m.Runtime.Stop(ctx, f.VM())
 }
 
 func (m *Manager) recipients() ([]age.Recipient, error) {
@@ -237,6 +279,8 @@ func (m *Manager) collect(ctx context.Context, f *manifest.Manifest) error {
 	if err != nil {
 		return err
 	}
+	ctx, end := context.WithTimeout(ctx, m.Patience.Collect)
+	defer end()
 	seal := func(w io.Writer) (io.WriteCloser, error) { return age.Encrypt(w, to...) }
 	_, err = m.pull(ctx, f, "transcripts", seal, append([]string{"sh", "-c", transcripts, "sh"}, m.Transcripts...))
 	return err
@@ -266,6 +310,9 @@ type Status struct {
 // List gives the sandboxes and what is left of others. It says what it could not read, and still gives the rest.
 func (m *Manager) List(ctx context.Context) ([]Status, error) {
 	states, err := m.Runtime.States(ctx)
+	if err != nil {
+		states = nil
+	}
 	errs := []error{err}
 	names, err := manifest.Names(m.Dir)
 	errs = append(errs, err)
@@ -277,7 +324,10 @@ func (m *Manager) List(ctx context.Context) ([]Status, error) {
 			continue
 		}
 		s := Status{Name: name, VM: f.VM(), State: string(states[f.VM()]), Created: f.Created}
-		if s.State == "" {
+		switch {
+		case states == nil:
+			s.State = "unknown"
+		case s.State == "":
 			s.State = "no VM"
 		}
 		if !f.Ready || f.Collected || s.State == "no VM" {

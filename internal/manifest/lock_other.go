@@ -19,11 +19,3 @@ func lock(path string) (func(), error) {
 	}
 	return func() { _ = f.Close() }, nil
 }
-
-func syncFolder(path string) error {
-	d, err := os.Open(path) //nolint:gosec // the manifests' own folder
-	if err != nil {
-		return err
-	}
-	return errors.Join(d.Sync(), d.Close())
-}

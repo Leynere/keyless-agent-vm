@@ -16,6 +16,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/Leynere/keyless-agent-vm/internal/disk"
 )
 
 // VM is the kind of the first resource, and the last one deleted.
@@ -34,6 +36,8 @@ type Manifest struct {
 	Created time.Time `json:"created"`
 	// Ready says that create went to its end. Before that, nobody worked in the sandbox.
 	Ready bool `json:"ready"`
+	// Checked says that the VM passed the self-test since it was last started.
+	Checked bool `json:"checked"`
 	// Collected says that destroy has taken what it keeps of the sandbox, and only has to delete.
 	Collected bool       `json:"collected"`
 	Resources []Resource `json:"resources"`
@@ -134,7 +138,11 @@ func held(dir, name string) (*Manifest, error) {
 }
 
 func (m *Manifest) read() error {
-	b, err := os.ReadFile(m.path)
+	var b []byte
+	err := disk.Retry(func() (err error) {
+		b, err = os.ReadFile(m.path)
+		return err
+	})
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("%s: %w", m.Name, ErrNone)
 	}
@@ -169,7 +177,7 @@ func (m *Manifest) Drop(r Resource) error {
 	case i == 0 && len(m.Resources) > 1:
 		return errors.New("the VM is the last thing deleted")
 	case i == 0:
-		return os.Remove(m.path)
+		return disk.Retry(func() error { return os.Remove(m.path) })
 	}
 	m.Resources = slices.Delete(m.Resources, i, i+1)
 	return m.Save()
@@ -189,10 +197,7 @@ func (m *Manifest) Save() error {
 	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
 		return err
 	}
-	if err := os.Rename(m.path+".new", m.path); err != nil {
-		return err
-	}
-	return syncFolder(filepath.Dir(m.path))
+	return disk.Replace(m.path+".new", m.path)
 }
 
 // Close lets another command hold the sandbox.

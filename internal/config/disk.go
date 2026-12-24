@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/Leynere/keyless-agent-vm/internal/disk"
 )
 
 // OnDisk checks the folders as they are on the disk, where ParseSettings only reads their names: a link, a short name of
@@ -71,7 +73,7 @@ func chain(path string) ([]fs.FileInfo, error) {
 		out = append(out, info)
 		up := filepath.Dir(path)
 		if up == path {
-			return out, nil
+			return out, disk.RealDrive(filepath.VolumeName(path))
 		}
 		path = up
 	}

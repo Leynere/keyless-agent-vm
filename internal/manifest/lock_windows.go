@@ -14,6 +14,3 @@ func lock(path string) (func(), error) {
 	}
 	return func() { _ = syscall.CloseHandle(h) }, nil
 }
-
-// syncFolder does nothing: Windows has no such call, and NTFS writes its renames in its journal.
-func syncFolder(string) error { return nil }

@@ -11,12 +11,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/Leynere/keyless-agent-vm/internal/disk"
 )
 
 // Limits caps one copy, so a sandbox cannot fill my disk.
 type Limits struct {
 	Bytes   int64 // of all the files together, once unpacked
-	Entries int   // files and folders
+	Entries int   // files and folders, those that only a path names included
 }
 
 // Seal encrypts what is written to it, until it is closed.
@@ -41,7 +43,7 @@ func Out(r io.Reader, staging, to string, limits Limits, seal Seal) (err error) 
 	if err := unpack(r, staging, limits, seal); err != nil {
 		return err
 	}
-	return os.Rename(staging, to)
+	return disk.Replace(staging, to)
 }
 
 func unpack(r io.Reader, staging string, limits Limits, seal Seal) error {
@@ -51,7 +53,7 @@ func unpack(r io.Reader, staging string, limits Limits, seal Seal) error {
 		return err
 	}
 	defer root.Close() //nolint:errcheck // every file is closed on its own
-	u := unpacker{seal: seal, root: root, staging: staging, left: limits.Bytes, seen: map[string]string{}, folders: folders{}}
+	u := unpacker{seal: seal, root: root, staging: staging, left: limits.Bytes, room: limits.Entries, seen: map[string]string{}, folders: folders{}}
 	archive := tar.NewReader(r)
 	for entries := 0; ; entries++ {
 		h, err := archive.Next()
@@ -85,6 +87,7 @@ type unpacker struct {
 	root    *os.Root
 	staging string
 	left    int64             // bytes that can still be written
+	room    int               // files and folders that can still be made
 	seen    map[string]string // the entries written, by folded path: "" for a file, the path as written for a folder
 	folders folders
 }
@@ -113,6 +116,9 @@ func (u *unpacker) entry(h *tar.Header, content io.Reader) error {
 		}
 		if seen {
 			return refuse(errors.New("the archive holds it twice, or under two spellings that Windows takes for one"))
+		}
+		if u.room--; u.room < 0 {
+			return refuse(errors.New("the copy holds too many files and folders"))
 		}
 		if err := u.folders.add(folder, fold(names[i])); err != nil {
 			return refuse(err)
@@ -156,7 +162,10 @@ func (u *unpacker) file(h *tar.Header, path string, content io.Reader) (err erro
 	if err != nil {
 		return fmt.Errorf("the sandbox's archive cannot be read: %w", err)
 	}
-	return to.Close() // the end of what is encrypted
+	if err := to.Close(); err != nil || u.seal == nil { // it writes the end of what is encrypted
+		return err
+	}
+	return errors.Join(f.Sync(), disk.SyncAbove(f.Name())) // what is sealed is kept: its VM is about to be deleted
 }
 
 type nopCloser struct{ io.Writer }

@@ -130,6 +130,10 @@ func TestOutRefused(t *testing.T) {
 	if _, _, err := out(t, archive(t, many...)); err == nil {
 		t.Error("more entries than the limit are accepted")
 	}
+	deep := strings.Repeat("a/", 15)
+	if _, _, err := out(t, archive(t, entry{"b/" + deep + "x", "", 0}, entry{"c/" + deep + "x", "", 0})); err == nil {
+		t.Error("the folders that a path makes are not counted")
+	}
 	good := archive(t, entry{"a", strings.Repeat("x", 900), 0})
 	for _, b := range [][]byte{good[:700], []byte("not an archive")} {
 		if _, _, err := out(t, b); err == nil {
@@ -162,6 +166,7 @@ func TestNames(t *testing.T) {
 		"GI7D29~1", "a/GIT~1/config", ".g\u200cit", ".git\u200b", "\ufeff.git", "a.", "a ", "a/b./c", "a\x00", "a\n", "a\x1b[31m", "a\u202egnp.exe",
 		"a\u00a0", "a\u2028", "a\xff", "CON", "con", "nul.txt", "NUL .txt", "aux.tar.gz", "com1", "COM¹.txt", "lpt9", "conin$",
 		"x.lnk", "x.LNK", "x.url", "x.library-ms", "x.searchConnector-ms", "x.scf", "desktop.ini", "a/DESKTOP.INI", "DESKTO~1.INI",
+		"x.{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
 		strings.Repeat("a", 256), strings.Repeat("a/", 65) + "a", strings.Repeat(strings.Repeat("a", 200)+"/", 6) + "a",
 	} {
 		if names, err := parts(name); err == nil {
@@ -170,7 +175,7 @@ func TestNames(t *testing.T) {
 	}
 	for name, want := range map[string]int{
 		"a": 1, "./a": 1, "a/": 1, "a/b/c.txt": 3, ".": 0, "./": 0, ".github/workflows/x.yml": 3, ".gitignore": 1, "git": 1, "a.git": 1, "é/日本.txt": 2,
-		"a b": 1, " a": 1, "common.txt": 1, "com10": 1, "null": 1, "x.lnk.txt": 1, "backup~": 1, "a~b": 1, "...a": 1, strings.Repeat("a", 255): 1,
+		"a b": 1, " a": 1, "common.txt": 1, "com10": 1, "null": 1, "x.lnk.txt": 1, "backup~": 1, "a~b": 1, "...a": 1, "{a}.x": 1, strings.Repeat("a", 255): 1,
 	} {
 		if names, err := parts(name); err != nil || len(names) != want {
 			t.Errorf("%q gives %q, %v", name, names, err)

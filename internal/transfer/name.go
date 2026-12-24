@@ -21,6 +21,8 @@ var (
 	device = regexp.MustCompile(`^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[0-9¹²³]) *(\..*)?$`)
 	// The second name Windows gives a file: GIT~1 is .git.
 	short = regexp.MustCompile(`^[^.]{1,7}~[0-9]{1,6}(\.[^.]{0,3})?$`)
+	// x.{CLSID}: Windows shows the folder or file as the object that the identifier names.
+	object = regexp.MustCompile(`\.\{[^}]*\}$`)
 	// Files that Windows acts on as soon as their folder is opened: they can send my login's hash to a server.
 	opened = []string{".LNK", ".URL", ".WEBSITE", ".LIBRARY-MS", ".SEARCHCONNECTOR-MS", ".SEARCH-MS", ".SCF", ".THEME"}
 )
@@ -74,7 +76,7 @@ func checkName(name string) error {
 		return errors.New("git runs what a .git folder or file says: code comes out through a pull request")
 	case short.MatchString(folded):
 		return errors.New("its name is a short name of Windows, which can stand for another file")
-	case folded == "DESKTOP.INI" || slices.ContainsFunc(opened, func(end string) bool { return strings.HasSuffix(folded, end) }):
+	case folded == "DESKTOP.INI" || object.MatchString(folded) || slices.ContainsFunc(opened, func(end string) bool { return strings.HasSuffix(folded, end) }):
 		return errors.New("such a file is acted on by Windows as soon as its folder is opened")
 	}
 	return nil
