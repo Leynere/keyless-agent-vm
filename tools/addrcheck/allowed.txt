@@ -4,11 +4,18 @@
 100.64.0.0/10       # private, between a provider and its customers
 169.254.0.0/16      # link-local
 172.16.0.0/12       # private
+192.0.0.0/24        # kept for protocols
+192.88.99.0/24      # 6to4's relays
 192.168.0.0/16      # private
+198.18.0.0/15       # tests of network devices
 224.0.0.0/4         # multicast
+240.0.0.0/4         # kept for later
 fc00::/7            # unique local
 fe80::/10           # link-local
 ff00::/8            # multicast
+2000::/3            # the internet in IPv6
+2001::/23           # kept for protocols, Teredo
+3fff::/20           # documentation
 ::ffff:0:0/96       # IPv4 inside IPv6
 ::ffff              # its start, as the plan writes it
 ::ffff:127.0.0.1
