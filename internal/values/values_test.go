@@ -81,8 +81,11 @@ func wide(s string) string { return strings.Join(strings.Split(s, ""), "\x00") +
 
 func same(s string) string { return s }
 
+// nested writes a text as JSON does inside another JSON text.
+func nested(s string) string { return strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) }
+
 var ways = map[string]func(string) string{
-	"plain": same, "upper": strings.ToUpper, "url": url.QueryEscape, "percent": percent, "json": escaped, "base64": b64, "base64 url": b64url, "utf-16": wide,
+	"plain": same, "upper": strings.ToUpper, "url": url.QueryEscape, "percent": percent, "json": escaped, "in json": nested, "base64": b64, "base64 url": b64url, "utf-16": wide,
 	"real utf-16": func(s string) string {
 		var b []byte
 		for _, u := range utf16.Encode([]rune(s)) {
@@ -131,6 +134,25 @@ func TestLatin(t *testing.T) {
 	for _, sent := range []string{"/%C9t%E9-Vps", "/%c9T%e9-vps", "\xc9t\xe9-Vps", b64("\xc9t\xe9-Vps")} {
 		if err := l.Check("url", []byte(sent)); err == nil {
 			t.Errorf("%q passes", sent)
+		}
+	}
+}
+
+// JSON in JSON, as an ordinary encoder writes it.
+func TestNested(t *testing.T) {
+	l := list(t)
+	emoji, err := Parse(strings.NewReader("team-\U0001F600-one\ncorp\\ubeef1\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sent := range []string{`zo\u006ee-of-tests`, nested(`zo\u006ee-of-tests`), nested(nested(`zo\u006ee-of-tests`)), nested(nested(escaped("zone-of-tests")))} {
+		if err := l.Check("body", []byte(sent)); err == nil {
+			t.Errorf("not found in %s", sent)
+		}
+	}
+	for _, sent := range []string{`team-\ud83d\ude00-one`, nested(`team-\ud83d\ude00-one`), nested(nested(`team-\ud83d\ude00-one`)), `corp\ubeef1`, nested(`corp\ubeef1`)} {
+		if err := emoji.Check("body", []byte(sent)); err == nil {
+			t.Errorf("not found in %s", sent)
 		}
 	}
 }
@@ -244,6 +266,19 @@ func squeeze(t testing.TB, encoding, s string) []byte {
 
 func TestBody(t *testing.T) {
 	l := list(t)
+	member := func(h gzip.Header, text string) []byte {
+		var b bytes.Buffer
+		w := gzip.NewWriter(&b)
+		w.Header = h
+		if _, err := io.WriteString(w, text); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	noise := strings.Repeat("\u00e9\u00ff", 1000)
 	value := "it is zone-of-tests"
 	twice := squeeze(t, "gzip", string(squeeze(t, "deflate", value)))
 	for name, c := range map[string]struct {
@@ -267,7 +302,11 @@ func TestBody(t *testing.T) {
 	}{
 		"not text": {"", []byte("\x89PNG\x00")}, "not UTF-8": {"", []byte("caf\xe9")}, "a wrong encoding": {"gzip", []byte("hello")},
 		"an unknown encoding": {"zstd", []byte("hello")}, "too large": {"gzip", squeeze(t, "gzip", strings.Repeat("a", 5000))},
-		"cut":             {"gzip", squeeze(t, "gzip", "hello")[:20]},
+		"cut":              {"gzip", squeeze(t, "gzip", "hello")[:20]},
+		"in gzip's header": {"gzip", member(gzip.Header{Extra: []byte(noise)}, "hello")}, "in its comments": {"gzip", bytes.Repeat(member(gzip.Header{Comment: noise[:800]}, "hello"), 3)},
+		"in its names": {"gzip", bytes.Repeat(member(gzip.Header{Name: noise[:800]}, "hello"), 3)}, "in a later header": {"gzip", append(squeeze(t, "gzip", "hello"), member(gzip.Header{Extra: []byte(noise)}, "hello")...)},
+		"in many headers": {"gzip", bytes.Repeat(member(gzip.Header{Name: "a name"}, ""), 100)}, "in many dates": {"gzip", bytes.Repeat(squeeze(t, "gzip", ""), 200)},
+		"in gzip in gzip": {"gzip, gzip", squeeze(t, "gzip", string(bytes.Repeat(member(gzip.Header{Name: noise[:800]}, "hello"), 3)))},
 		"more after gzip": {"gzip", append(squeeze(t, "gzip", "hello"), "more"...)}, "more after deflate": {"deflate", append(squeeze(t, "deflate", "hello"), "more"...)},
 	} {
 		var u *Unreadable
@@ -279,7 +318,7 @@ func TestBody(t *testing.T) {
 		}
 	}
 	for encoding, body := range map[string][]byte{
-		"": []byte(`{"title":"\u00e9t\u00e9"}`), "identity": nil, "gzip": squeeze(t, "gzip", "hello"), "deflate , gzip": squeeze(t, "gzip", string(squeeze(t, "deflate", "x"))),
+		"": []byte(`{"title":"\u00e9t\u00e9"}`), "identity": nil, "gzip": squeeze(t, "gzip", "hello"), "x-gzip": bytes.Repeat(member(gzip.Header{Name: "notes.txt"}, "hello"), 5), "deflate , gzip": squeeze(t, "gzip", string(squeeze(t, "deflate", "x"))),
 	} {
 		if err := l.Body(encoding, body, 1000, false); err != nil {
 			t.Errorf("%q: %v", encoding, err)
@@ -372,11 +411,15 @@ func FuzzCheck(f *testing.F) {
 	f.Add("before ", " after", uint8(5))
 	f.Add("\\", "%", uint8(1))
 	f.Add("QUJ", "=\n", uint8(3))
-	f.Add("\x01\aPTE", "="+strings.Repeat("\xe0", 2000), uint8(189)) // a short one, encoded twice in noise
+	f.Add("\x00\x80\x00\\\\\\\x00", "\xe8\x03\x00\x00er", uint8(37))
+	f.Add("\"C:\\", "\\", uint8(44))                                // JSON in JSON
+	f.Add("\x01\aPTE", "="+strings.Repeat("\xe0", 2000), uint8(10)) // a short one, encoded twice in noise
 	l := list(f)
-	order := []func(string) string{same, percent, escaped, b64, b64url, wide}
+	order := []func(string) string{same, percent, escaped, b64, b64url, wide, nested}
 	f.Fuzz(func(t *testing.T, before, after string, way uint8) {
-		before = strings.TrimRight(before, `\`) // one more would make a plain \ of the first escape
+		// One more \ would make a plain \ of the first escape. The zeros between them are dropped, to read UTF-16: no JSON has
+		// any, after a \ either.
+		before = strings.TrimRight(before, "\\\x00")
 		first, second := order[int(way)%len(order)], order[int(way)/len(order)%len(order)]
 		if l.Check("body", []byte(before+after)) != nil {
 			return
