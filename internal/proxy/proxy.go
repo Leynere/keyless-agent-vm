@@ -32,6 +32,9 @@ const (
 	maxAnswer = 64 << 10        // bytes of an answer's headers, which take many times that once read
 	bodyTime  = 5 * time.Minute // to receive a body that is held
 	halfTime  = 5 * time.Minute // without a byte, in a tunnel with one side done
+
+	maxStreams = 32       // requests at one time in an HTTP/2 connection
+	maxAhead   = 64 << 10 // bytes received of each before they are read. HTTP/2 lets a client send as many before it knows the limit
 )
 
 // Config is what one sandbox's proxy needs.
@@ -118,7 +121,8 @@ func New(c Config) (*Proxy, error) {
 	}
 	p.outer = &http.Server{Handler: http.HandlerFunc(p.serveOuter), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute, MaxHeaderBytes: 16 << 10, ErrorLog: quiet}
 	p.inner = &http.Server{
-		HTTP2:   &http.HTTP2Config{MaxConcurrentStreams: 32},
+		// The connection has room for all its requests: the uploads that wait for memory would block those that have it.
+		HTTP2:   &http.HTTP2Config{MaxConcurrentStreams: maxStreams, MaxReceiveBufferPerStream: maxAhead, MaxReceiveBufferPerConnection: maxStreams * maxAhead},
 		Handler: http.HandlerFunc(p.serveInner), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute, MaxHeaderBytes: 16 << 10, ErrorLog: quiet,
 		TLSConfig: &tls.Config{NextProtos: []string{"h2", "http/1.1"}, MinVersion: tls.VersionTLS12},
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {

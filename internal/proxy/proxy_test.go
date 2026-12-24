@@ -590,6 +590,36 @@ func TestBodiesAreBounded(t *testing.T) {
 	}
 }
 
+// The uploads that wait for memory leave room, in the connection they share, to those that have it.
+func TestParallelUploads(t *testing.T) {
+	const size, uploads = 1 << 20, 12
+	l := newLab(t, func(c *Config) { c.MaxBody = size })
+	if status, _ := l.send("GET", "https://mcp.example.com/", ""); status != 200 { // opens the connection
+		t.Fatalf("%d", status)
+	}
+	body := strings.Repeat("some words, ", size/12)
+	var all sync.WaitGroup
+	for range uploads {
+		all.Go(func() {
+			r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://mcp.example.com/", io.MultiReader(strings.NewReader(body))) // of no known length
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			answer, err := l.client.Do(r)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_ = answer.Body.Close()
+			if answer.StatusCode != 200 || answer.ProtoMajor != 2 {
+				t.Errorf("%d over %s", answer.StatusCode, answer.Proto)
+			}
+		})
+	}
+	all.Wait()
+}
+
 func TestAnswerHeadersAreBounded(t *testing.T) {
 	l := newLab(t, nil)
 	for _, to := range []string{"http://example.com/headers", "https://example.com/headers"} { // HTTP/1.1 and HTTP/2
