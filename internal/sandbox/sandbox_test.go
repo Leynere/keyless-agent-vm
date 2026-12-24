@@ -687,8 +687,8 @@ func TestSweep(t *testing.T) {
 
 // The scripts, run for real.
 func TestScripts(t *testing.T) {
-	if goruntime.GOOS == "windows" {
-		t.Skip("the scripts run in a Linux VM")
+	if goruntime.GOOS != "linux" {
+		t.Skip("the scripts run in a Linux VM, with its GNU tools")
 	}
 	l, ctx := newLab(t), t.Context()
 	if err := l.Manager.Create(ctx, "dev"); err != nil {
