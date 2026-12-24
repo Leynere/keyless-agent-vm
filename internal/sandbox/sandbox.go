@@ -1,0 +1,299 @@
+// Package sandbox is the lifecycle of a sandbox, whatever its runtime (docs/plan.md, "Lifecycle").
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"filippo.io/age"
+
+	"github.com/Leynere/keyless-agent-vm/internal/config"
+	"github.com/Leynere/keyless-agent-vm/internal/manifest"
+	"github.com/Leynere/keyless-agent-vm/internal/runtime"
+	"github.com/Leynere/keyless-agent-vm/internal/transfer"
+)
+
+// Manager runs the commands of the CLI.
+type Manager struct {
+	Settings *config.Settings
+	Dir      string // of the manifests, which only the CLI's account reads
+	Runtime  runtime.Runtime
+	// Undo deletes a resource of the manifest, by its kind, all but the VM. One already deleted is no error.
+	Undo map[string]func(ctx context.Context, id string) error
+	// Transcripts are the agents' own records, collected by destroy: paths under the home folder of the VM's user.
+	Transcripts []string
+	Warn        func(string)
+}
+
+// Create makes the sandbox of <name>.yaml. When it fails, what it made stays in the manifest, for destroy.
+func (m *Manager) Create(ctx context.Context, name string) error {
+	c, err := m.config(ctx, name)
+	if err != nil {
+		return err
+	}
+	return m.create(ctx, c)
+}
+
+func (m *Manager) create(ctx context.Context, c *config.Sandbox) error {
+	f, err := manifest.New(m.Dir, c.Name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := m.Runtime.Create(ctx, f.VM(), c); err != nil {
+		return fmt.Errorf("the VM was not made: %w\nRun destroy %s to remove what is left", err, c.Name)
+	}
+	if err := m.audit(ctx, f.VM()); err != nil {
+		return err
+	}
+	f.Ready = true
+	return f.Save()
+}
+
+// audit stops a VM that is not as closed as it was made.
+func (m *Manager) audit(ctx context.Context, vm string) error {
+	if err := m.Runtime.Audit(ctx, vm); err != nil {
+		// Also when the audit failed because the command was interrupted.
+		return errors.Join(fmt.Errorf("the self-test failed, so the VM is stopped: %w", err), m.Runtime.Stop(context.WithoutCancel(ctx), vm))
+	}
+	return nil
+}
+
+// config reads a sandbox's config, from the configs folder only, and has the runtime agree to it.
+func (m *Manager) config(ctx context.Context, name string) (*config.Sandbox, error) {
+	if err := manifest.CheckName(name); err != nil {
+		return nil, err
+	}
+	if err := m.Settings.OnDisk(); err != nil {
+		return nil, err
+	}
+	if _, err := m.recipients(); err != nil { // now, rather than at destroy
+		return nil, err
+	}
+	path := filepath.Join(m.Settings.Folders.Configs, name+".yaml")
+	f, err := os.Open(path) //nolint:gosec // the name is checked
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close() //nolint:errcheck // only read
+	c, err := config.ParseSandbox(f, name)
+	if err != nil {
+		return nil, fmt.Errorf("%s:\n%w", path, err)
+	}
+	return c, m.Runtime.Check(ctx, c)
+}
+
+// Start starts a stopped sandbox.
+func (m *Manager) Start(ctx context.Context, name string) error {
+	c, err := m.config(ctx, name)
+	if err != nil {
+		return err
+	}
+	f, err := m.open(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if f.Collected { // it will hold new work: a destroy that was interrupted begins again
+		f.Collected = false
+		if err := f.Save(); err != nil {
+			return err
+		}
+	}
+	return m.start(ctx, f, c)
+}
+
+func (m *Manager) start(ctx context.Context, f *manifest.Manifest, _ *config.Sandbox) error {
+	if err := m.Runtime.Start(ctx, f.VM()); err != nil {
+		return err
+	}
+	return m.audit(ctx, f.VM())
+}
+
+// Stop stops a sandbox, which keeps its disk.
+func (m *Manager) Stop(ctx context.Context, name string) error {
+	f, err := manifest.Open(m.Dir, name) // also one that create left half-way
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return m.Runtime.Stop(ctx, f.VM())
+}
+
+// open gives a sandbox whose create went to its end.
+func (m *Manager) open(name string) (*manifest.Manifest, error) {
+	f, err := manifest.Open(m.Dir, name)
+	if err != nil {
+		return nil, err
+	}
+	if !f.Ready {
+		f.Close()
+		return nil, fmt.Errorf("the sandbox %s was not made whole: destroy it, then create it again", name)
+	}
+	return f, nil
+}
+
+// Terminal opens a terminal in a sandbox, on a command or on its shell. It holds no lock: cp works meanwhile.
+func (m *Manager) Terminal(ctx context.Context, name string, command ...string) error {
+	f, err := m.open(name)
+	if err != nil {
+		return err
+	}
+	f.Close()
+	if f.Collected {
+		return fmt.Errorf("the destroy of %s has begun, and would not see new work: run it again, or start the sandbox to keep it", name)
+	}
+	return m.Runtime.Terminal(ctx, f.VM(), command...)
+}
+
+// Destroy deletes a sandbox and all that was made for it. Without force, it refuses while there is unpushed work, or if
+// the transcripts cannot be collected. It can be interrupted anywhere and run again.
+func (m *Manager) Destroy(ctx context.Context, name string, force bool) error {
+	f, err := manifest.Open(m.Dir, name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return m.destroy(ctx, f, force)
+}
+
+func (m *Manager) destroy(ctx context.Context, f *manifest.Manifest, force bool) error {
+	if f.Ready && !f.Collected {
+		if err := m.leave(ctx, f, force); err != nil {
+			if !force || ctx.Err() != nil {
+				return fmt.Errorf("%w\nNothing is deleted. destroy --force goes on without", err)
+			}
+			m.Warn(err.Error())
+		}
+		f.Collected = true
+		if err := f.Save(); err != nil {
+			return err
+		}
+	}
+	for _, r := range slices.Backward(slices.Clone(f.Resources)) {
+		undo := m.Undo[r.Kind]
+		if r.Kind == manifest.VM {
+			undo = m.Runtime.Delete
+		}
+		if undo == nil {
+			return fmt.Errorf("this version cannot delete the %s %s: use the one that made it", r.Kind, r.ID)
+		}
+		if err := undo(ctx, r.ID); err != nil {
+			return fmt.Errorf("the %s %s is not deleted: %w\nRun destroy %s again", r.Kind, r.ID, err, f.Name)
+		}
+		if err := f.Drop(r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// leave checks that no work is lost with the VM, and collects the transcripts.
+func (m *Manager) leave(ctx context.Context, f *manifest.Manifest, force bool) error {
+	states, err := m.Runtime.States(ctx)
+	if err != nil {
+		return err
+	}
+	switch states[f.VM()] {
+	case runtime.Running:
+	case runtime.Stopped:
+		if err := m.start(ctx, f, nil); err != nil {
+			return err
+		}
+	default:
+		return errors.New("the VM is gone, and its transcripts with it")
+	}
+	if !force {
+		if err := m.unpushed(ctx, f.VM()); err != nil {
+			return err
+		}
+	}
+	if err := m.collect(ctx, f); err != nil {
+		return fmt.Errorf("the transcripts were not collected: %w", err)
+	}
+	return nil
+}
+
+func (m *Manager) recipients() ([]age.Recipient, error) {
+	to, err := age.ParsePostQuantumRecipients(strings.NewReader(m.Settings.AgeRecipient))
+	if err != nil { // its own message can hold the key, which can be the wrong one
+		return nil, errors.New("ageRecipient: not a public key made by age-keygen 1.4 or later")
+	}
+	return to, nil
+}
+
+func (m *Manager) collect(ctx context.Context, f *manifest.Manifest) error {
+	if len(m.Transcripts) == 0 {
+		return nil
+	}
+	to, err := m.recipients()
+	if err != nil {
+		return err
+	}
+	seal := func(w io.Writer) (io.WriteCloser, error) { return age.Encrypt(w, to...) }
+	_, err = m.pull(ctx, f, "transcripts", seal, append([]string{"sh", "-c", transcripts, "sh"}, m.Transcripts...))
+	return err
+}
+
+// Rebuild deletes a sandbox and makes it again from its config, which is checked first.
+func (m *Manager) Rebuild(ctx context.Context, name string, force bool) error {
+	c, err := m.config(ctx, name)
+	if err != nil {
+		return err
+	}
+	if err := m.Destroy(ctx, name, force); err != nil {
+		return err
+	}
+	return m.create(ctx, c)
+}
+
+// Status is a line of list.
+type Status struct {
+	Name    string // empty for a VM that no manifest knows
+	VM      string
+	State   string
+	Created time.Time
+	Left    []manifest.Resource // what an interrupted create or destroy left
+}
+
+// List gives the sandboxes and what is left of others. It says what it could not read, and still gives the rest.
+func (m *Manager) List(ctx context.Context) ([]Status, error) {
+	states, err := m.Runtime.States(ctx)
+	errs := []error{err}
+	names, err := manifest.Names(m.Dir)
+	errs = append(errs, err)
+	var out []Status
+	for _, name := range names {
+		f, err := manifest.Look(m.Dir, name)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		s := Status{Name: name, VM: f.VM(), State: string(states[f.VM()]), Created: f.Created}
+		if s.State == "" {
+			s.State = "no VM"
+		}
+		if !f.Ready || f.Collected || s.State == "no VM" {
+			s.Left = f.Resources
+		}
+		delete(states, f.VM())
+		out = append(out, s)
+	}
+	for vm, state := range states {
+		if strings.HasPrefix(vm, "kav-") {
+			out = append(out, Status{VM: vm, State: string(state), Left: []manifest.Resource{{Kind: manifest.VM, ID: vm}}})
+		}
+	}
+	slices.SortFunc(out, func(a, b Status) int { return strings.Compare(a.Name+"\x00"+a.VM, b.Name+"\x00"+b.VM) })
+	return out, errors.Join(errs...)
+}
+
+// limits caps what one copy out of a sandbox writes on my disk.
+var limits = transfer.Limits{Bytes: 5 << 30, Entries: 100_000}

@@ -19,10 +19,14 @@ type Limits struct {
 	Entries int   // files and folders
 }
 
+// Seal encrypts what is written to it, until it is closed.
+type Seal func(io.Writer) (io.WriteCloser, error)
+
 // Out reads the tar archive that a sandbox sends and makes the folder to from it. It writes only regular files and
 // folders, into staging, a new folder on the same drive that nothing else reads; to appears once the whole archive has
-// passed. On any refusal the copy stops, staging is deleted and to does not exist.
-func Out(r io.Reader, staging, to string, limits Limits) (err error) {
+// passed and r has ended without an error. With seal, which can be nil, each file is encrypted before it touches the disk,
+// and its name gets .age. On any refusal the copy stops, staging is deleted and to does not exist.
+func Out(r io.Reader, staging, to string, limits Limits, seal Seal) (err error) {
 	if _, err := os.Lstat(to); !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("%s: it already exists, or cannot be looked at", to)
 	}
@@ -34,24 +38,32 @@ func Out(r io.Reader, staging, to string, limits Limits) (err error) {
 			err = errors.Join(err, os.RemoveAll(staging))
 		}
 	}()
-	if err := unpack(r, staging, limits); err != nil {
+	if err := unpack(r, staging, limits, seal); err != nil {
 		return err
 	}
 	return os.Rename(staging, to)
 }
 
-func unpack(r io.Reader, staging string, limits Limits) error {
+func unpack(r io.Reader, staging string, limits Limits, seal Seal) error {
 	// A Root refuses by itself a path that leaves it, links included: a second barrier after parts.
 	root, err := os.OpenRoot(staging)
 	if err != nil {
 		return err
 	}
 	defer root.Close() //nolint:errcheck // every file is closed on its own
-	u := unpacker{root: root, staging: staging, left: limits.Bytes, seen: map[string]string{}, folders: folders{}}
+	u := unpacker{seal: seal, root: root, staging: staging, left: limits.Bytes, seen: map[string]string{}, folders: folders{}}
 	archive := tar.NewReader(r)
 	for entries := 0; ; entries++ {
 		h, err := archive.Next()
 		if errors.Is(err, io.EOF) {
+			// The archive says that it ends. The command that sends it says whether it did all its work.
+			n, err := io.Copy(io.Discard, io.LimitReader(r, padding+1))
+			if err == nil && n > padding {
+				err = errors.New("it goes on after its end")
+			}
+			if err != nil {
+				return fmt.Errorf("the sandbox's archive cannot be read: %w", err)
+			}
 			return nil
 		}
 		if err != nil {
@@ -66,7 +78,10 @@ func unpack(r io.Reader, staging string, limits Limits) error {
 	}
 }
 
+const padding = 1 << 20 // tar fills its last block with zeros: 10 KB by default
+
 type unpacker struct {
+	seal    Seal
 	root    *os.Root
 	staging string
 	left    int64             // bytes that can still be written
@@ -118,6 +133,9 @@ func (u *unpacker) file(h *tar.Header, path string, content io.Reader) (err erro
 	if h.Size > u.left {
 		return &Refused{h.Name, errors.New("the copy is over its size limit")}
 	}
+	if u.seal != nil {
+		path += ".age"
+	}
 	f, err := u.root.OpenFile(filepath.FromSlash(path), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
@@ -127,10 +145,20 @@ func (u *unpacker) file(h *tar.Header, path string, content io.Reader) (err erro
 		return fmt.Errorf("the file cannot be marked as downloaded from the internet: %w", err)
 	}
 	// The size of the header is what the reader gives at most, holes of a sparse file included.
-	n, err := io.Copy(f, content)
+	var to io.WriteCloser = nopCloser{f}
+	if u.seal != nil {
+		if to, err = u.seal(f); err != nil {
+			return err
+		}
+	}
+	n, err := io.Copy(to, content)
 	u.left -= n
 	if err != nil {
 		return fmt.Errorf("the sandbox's archive cannot be read: %w", err)
 	}
-	return nil
+	return to.Close() // the end of what is encrypted
 }
+
+type nopCloser struct{ io.Writer }
+
+func (nopCloser) Close() error { return nil }

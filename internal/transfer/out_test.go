@@ -51,7 +51,7 @@ func out(t testing.TB, b []byte) (string, []string, error) {
 	t.Helper()
 	dir := t.TempDir()
 	staging, to := filepath.Join(dir, "staging"), filepath.Join(dir, "to")
-	err := Out(bytes.NewReader(b), staging, to, limits)
+	err := Out(bytes.NewReader(b), staging, to, limits, nil)
 	if _, serr := os.Lstat(staging); !errors.Is(serr, fs.ErrNotExist) {
 		t.Errorf("staging is left behind: %v", serr)
 	}
@@ -146,7 +146,7 @@ func TestOutExisting(t *testing.T) {
 		if err := os.MkdirAll(kept, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := Out(bytes.NewReader(b), filepath.Join(dir, "staging"), filepath.Join(dir, "to"), limits); err == nil {
+		if err := Out(bytes.NewReader(b), filepath.Join(dir, "staging"), filepath.Join(dir, "to"), limits, nil); err == nil {
 			t.Errorf("%s was already there: accepted", there)
 		}
 		if _, err := os.Stat(kept); err != nil {

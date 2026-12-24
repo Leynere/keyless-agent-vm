@@ -174,7 +174,7 @@ func TestNoValueInErrors(t *testing.T) {
 	doc, root := settings(t)
 	key := "AGE-SECRET-KEY-1" + strings.Repeat("Q", 58)
 	for _, c := range []struct{ from, to string }{
-		{"age1" + strings.Repeat("q", 58), key},
+		{"age1pq1yourpublickey", key},
 		{"version: 1", "version: " + key},
 		{root + "configs/values.txt", key},
 		{root + "inbox", "[" + key + "]"},
@@ -235,7 +235,8 @@ func TestWindowsPaths(t *testing.T) {
 func TestSettingsRefused(t *testing.T) {
 	doc, root := settings(t)
 	for name, c := range map[string]struct{ from, to, says string }{
-		"not a public age key":       {"age1", "AGE-1", "ageRecipient"},
+		"not a public age key":       {"age1pq1", "AGE-1", "ageRecipient"},
+		"an older kind of age key":   {"age1pq1", "age1", "ageRecipient"},
 		"an unknown key":             {"version: 1", "version: 1\npassword: x", "password"},
 		"a missing folder":           {"  inbox: " + root + "inbox\n", "", "inbox"},
 		"a relative folder":          {"inbox: " + root + "inbox", "inbox: inbox", "folders.inbox: a full path"},
