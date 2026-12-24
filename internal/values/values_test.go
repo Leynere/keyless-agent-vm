@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -130,7 +132,7 @@ func TestTangled(t *testing.T) {
 		"nested":  b64(strings.Repeat("%0a+%25%30a+abcdefghijklmnopqrstuv", 20)) + " ",
 		"deep":    b64(b64(strings.Repeat("%0a+\\u0025abcdefghijklmnopqrs", 9))) + "%0a+\\n",
 	} {
-		body := []byte(strings.Repeat(unit, (1<<18)/len(unit)))
+		body := []byte(strings.Repeat(unit, (1<<17)/len(unit)))
 		err := l.Body("", body, 2<<20, true)
 		s := search{List: l, left: effort(body)}
 		if s.find(body, 0); s.left < -4*len(body) {
@@ -141,6 +143,41 @@ func TestTangled(t *testing.T) {
 		}
 	}
 	// What is large and ordinary is not.
+	noise := make([]byte, 1<<15)
+	_, _ = rand.NewChaCha8([32]byte{1}).Read(noise)
+	source, err := os.ReadFile("values_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := strings.NewReplacer("zone-of-tests", "x", "server-one", "x", "Server-One", "x", "SERVER-one", "x", "k8s-7f3a", "x", "K8S-7F3A", "x", `\u00c9-vps`, "x").Replace(string(source))
+	own = own[strings.Index(own, "func TestParse"):strings.Index(own, "func TestLatin")]
+	var archive bytes.Buffer
+	w := gzip.NewWriter(&archive)
+	_, _ = w.Write(noise)
+	_ = w.Close()
+	for name, body := range map[string]string{
+		"noise": string(noise), "an archive": archive.String(), "an archive sent as JSON": `{"message":"a%0Ab\n\u00e9","content":"` + b64(string(noise)) + `"}`,
+		"source code": strings.Repeat(own, 1+(1<<15)/len(own)),
+	} {
+		s := search{List: l, left: effort([]byte(body))}
+		s.find([]byte(body), 0)
+		if times := (effort([]byte(body)) - s.left) / len(body); times > 40 { // whatever the size
+			t.Errorf("%s: %d times its size are read", name, times)
+		}
+		if err := l.Body("", []byte(body), 20<<20, true); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		// A value in the middle of it is still found, whatever its encoding.
+		for way, encode := range ways {
+			at := len(body) / 2
+			if name == "an archive sent as JSON" {
+				at = 5
+			}
+			if err := l.Body("", []byte(body[:at]+" "+encode("a line of text that names zone-of-tests, and goes on")+" "+body[at:]), 20<<20, true); err == nil {
+				t.Errorf("%s: a value in it, encoded in %s, passes", name, way)
+			}
+		}
+	}
 	for _, body := range []string{strings.Repeat(`{"a":"b\n"},`, 20_000), wrap(b64(strings.Repeat("some code; ", 20_000))), url.QueryEscape(strings.Repeat("a b\n{c}", 20_000))} {
 		if err := l.Body("", []byte(body), 2<<20, false); err != nil {
 			t.Errorf("%.20q: %v", body, err)
@@ -243,6 +280,7 @@ func FuzzCheck(f *testing.F) {
 	f.Add("before ", " after", uint8(5))
 	f.Add("\\", "%", uint8(1))
 	f.Add("QUJ", "=\n", uint8(3))
+	f.Add("\x01\aPTE", "="+strings.Repeat("\xe0", 2000), uint8(189)) // a short one, encoded twice in noise
 	l := list(f)
 	order := []func(string) string{same, percent, escaped, b64, b64url, wide}
 	f.Fuzz(func(t *testing.T, before, after string, way uint8) {

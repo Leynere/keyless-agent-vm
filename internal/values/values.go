@@ -115,8 +115,9 @@ const layers = 3 // encodings one inside another
 // errTangled refuses what is made to keep a processor busy. No setting allows it: the values were not looked for everywhere.
 var errTangled = errors.New("this request has too many encodings one inside another to be checked against the forbidden values")
 
-// effort is how many bytes may be read, decoded ones included, to check a content. Base64 takes about 5 times its size.
-func effort(content []byte) int { return 1<<20 + 30*len(content) }
+// effort is how many bytes may be read, decoded ones included, to check a content. Code and archives take up to 25 times
+// their size.
+func effort(content []byte) int { return 1<<20 + 50*len(content) }
 
 type search struct {
 	*List
@@ -140,7 +141,24 @@ func (s *search) match(b []byte) {
 	}
 }
 
+// find looks through b and what it holds encoded. Where b can be read, encodings are followed one inside another. The rest,
+// such as an archive or base64 read from the wrong place, is noise: nearly every decoder finds something to do there and none
+// of it means anything. One encoding is followed in the noise of a content itself, and none in what was decoded from it.
 func (s *search) find(b []byte, layer int) {
+	s.look(b)
+	if layer == layers || s.over() {
+		return
+	}
+	texts := readable(b, min(8, s.length))
+	if layer == 0 && (len(texts) != 1 || len(texts[0]) != len(b)) {
+		s.decode(b, s.look)
+	}
+	for _, text := range texts {
+		s.decode(text, func(plain []byte) { s.find(plain, layer+1) })
+	}
+}
+
+func (s *search) look(b []byte) {
 	if s.left -= len(b); s.over() {
 		return
 	}
@@ -150,22 +168,22 @@ func (s *search) find(b []byte, layer int) {
 			s.match(plain)
 		}
 	}
-	if layer == layers {
-		return
-	}
+}
+
+func (s *search) decode(b []byte, each func([]byte)) {
 	for _, decode := range []func([]byte) []byte{unpercent, unform, unescape, unwide} {
 		if s.over() {
 			return
 		}
 		if plain := decode(b); plain != nil {
-			s.find(plain, layer+1)
+			each(plain)
 		}
 	}
 	if s.over() {
 		return
 	}
 	unbase64(b, s.length*4/3, func(plain []byte) bool { // three bytes make four characters
-		s.find(plain, layer+1)
+		each(plain)
 		return s.over()
 	})
 }

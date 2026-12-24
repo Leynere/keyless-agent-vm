@@ -3,6 +3,7 @@ package values
 import (
 	"bytes"
 	"encoding/base64"
+	"regexp"
 	"strconv"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -18,7 +19,16 @@ func unpercent(b []byte) []byte {
 	}
 	out, changed := make([]byte, 0, len(b)), false
 	for i := 0; i < len(b); i++ {
-		if c, ok := hex(b, i+1, 2); b[i] == '%' && ok {
+		if b[i] != '%' { // on to the next one, all at once
+			next := bytes.IndexByte(b[i:], '%')
+			if next < 0 {
+				next = len(b) - i
+			}
+			out = append(out, b[i:i+next]...)
+			i += next - 1
+			continue
+		}
+		if c, ok := hex(b, i+1, 2); ok {
 			out, changed = append(out, byte(c)), true //nolint:gosec // two digits make one byte
 			i += 2
 			continue
@@ -31,10 +41,12 @@ func unpercent(b []byte) []byte {
 	return out
 }
 
-// unform decodes a form, where a space is a +. It only matters after a line break: a + is also a character of base64, and an
-// indented line of it would read wrong.
+// indented is a line break and a space, in a form: encoded once, or in a JSON text too.
+var indented = regexp.MustCompile(`(?i)%(0[ad9]|5c[nrt])\+`)
+
+// unform decodes a form, where a space is a +. It only matters for an indented line: a + is also a character of base64.
 func unform(b []byte) []byte {
-	if bytes.IndexByte(b, '+') < 0 || !bytes.Contains(b, []byte("%0")) {
+	if bytes.IndexByte(b, '+') < 0 || !indented.Match(b) {
 		return nil
 	}
 	return unpercent(bytes.ReplaceAll(b, []byte("+"), []byte(" ")))
@@ -47,7 +59,16 @@ func unescape(b []byte) []byte {
 	}
 	out := make([]byte, 0, len(b))
 	for i := 0; i < len(b); i++ {
-		if b[i] != '\\' || i+1 == len(b) {
+		if b[i] != '\\' { // on to the next one, all at once
+			next := bytes.IndexByte(b[i:], '\\')
+			if next < 0 {
+				next = len(b) - i
+			}
+			out = append(out, b[i:i+next]...)
+			i += next - 1
+			continue
+		}
+		if i+1 == len(b) {
 			out = append(out, b[i])
 			continue
 		}
@@ -93,6 +114,36 @@ func unwide(b []byte) []byte {
 		return nil
 	}
 	return bytes.ReplaceAll(b, []byte{0}, nil)
+}
+
+// readable gives the stretches of b that can be read: whole if it is a text, or else around each run of so many characters
+// of ASCII, in one byte or in UTF-16. In noise, one place in a thousand starts a run of 8.
+func readable(b []byte, run int) [][]byte {
+	if utf8.Valid(b) {
+		return [][]byte{b}
+	}
+	const around = 8
+	var out [][]byte
+	from, to, start := 0, 0, 0 // the stretch being made, and the run being read
+	for i := 0; i <= len(b); i++ {
+		if i < len(b) && (b[i] >= ' ' && b[i] < 0x7f || b[i] == 0 || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+			continue
+		}
+		if i-start >= run {
+			if first := max(0, start-around); to == 0 || first > to {
+				if to > 0 {
+					out = append(out, b[from:to])
+				}
+				from = first
+			}
+			to = min(len(b), i+around)
+		}
+		start = i + 1
+	}
+	if to > 0 {
+		out = append(out, b[from:to])
+	}
+	return out
 }
 
 // latin reads as Latin-1 what is not UTF-8, for the values with an accent.

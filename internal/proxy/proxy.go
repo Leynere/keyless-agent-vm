@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Leynere/keyless-agent-vm/internal/values"
@@ -28,9 +29,10 @@ import (
 const TestHost = "self-test.keyless-agent-vm.invalid"
 
 const (
-	maxConns = 500             // open at one time
-	bodyTime = 5 * time.Minute // to receive a body that is held
-	halfTime = 5 * time.Minute // for the end of a tunnel once one side is done
+	maxConns  = 500             // from the sandbox, open at one time
+	maxFlying = 250             // requests and tunnels at work, each with a connection to a server at most
+	bodyTime  = 5 * time.Minute // to receive a body that is held
+	halfTime  = 5 * time.Minute // without a byte, in a tunnel with one side done
 )
 
 // Config is what one sandbox's proxy needs.
@@ -64,6 +66,7 @@ type Proxy struct {
 	connect  func(context.Context, netip.AddrPort) (net.Conn, error)
 
 	held   *budget       // by the bodies being checked or sent
+	flying chan struct{} // the requests and tunnels at work at one time
 	checks chan struct{} // the heads and bodies checked at one time: a crafted one takes a processor for a while
 
 	mu      sync.Mutex
@@ -83,7 +86,8 @@ func New(c Config) (*Proxy, error) {
 	p := &Proxy{
 		Config: c, password: sha256.Sum256([]byte(c.Password)), stopped: c.Stopped,
 		tunnels: &tunnels{ready: make(chan net.Conn), closed: make(chan struct{})},
-		held:    &budget{left: 4 * c.MaxBody, freed: make(chan struct{})}, checks: make(chan struct{}, max(1, runtime.NumCPU()/4)),
+		held:    &budget{left: 4 * c.MaxBody, freed: make(chan struct{})},
+		flying:  make(chan struct{}, maxFlying), checks: make(chan struct{}, max(1, runtime.NumCPU()/4)),
 	}
 	p.running, p.cut = context.WithCancel(context.Background())
 	dialer := &net.Dialer{Timeout: 15 * time.Second}
@@ -102,15 +106,20 @@ func New(c Config) (*Proxy, error) {
 			r.Header.Del("Alt-Svc") // another way to the server, not through here
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			w.(*counter).cause = err
-			refuse(w, http.StatusBadGateway, forSandbox(err))
+			if r.Context().Err() != nil { // the same words as for a value: a request that a stop overtakes tells nothing
+				refuse(w, r, http.StatusForbidden, errStopped)
+				return
+			}
+			refuse(w, r, http.StatusBadGateway, forSandbox(err))
 		},
 		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError), // its lines hold URLs
 	}
 	quiet := slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)
 	p.outer = &http.Server{Handler: http.HandlerFunc(p.serveOuter), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute, MaxHeaderBytes: 32 << 10, ErrorLog: quiet}
 	p.inner = &http.Server{
+		HTTP2:   &http.HTTP2Config{MaxConcurrentStreams: 100},
 		Handler: http.HandlerFunc(p.serveInner), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute, MaxHeaderBytes: 32 << 10, ErrorLog: quiet,
 		TLSConfig: &tls.Config{NextProtos: []string{"h2", "http/1.1"}, MinVersion: tls.VersionTLS12},
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
@@ -123,7 +132,7 @@ func New(c Config) (*Proxy, error) {
 // Serve answers the sandbox until Close.
 func (p *Proxy) Serve(l net.Listener) error {
 	go p.inner.Serve(p.tunnels) //nolint:errcheck // it ends with Close
-	return p.outer.Serve(&limited{l, make(chan struct{}, maxConns)})
+	return p.outer.Serve(&limited{Listener: l, slots: make(chan struct{}, maxConns), done: make(chan struct{})})
 }
 
 // Close ends everything at once.
@@ -170,16 +179,22 @@ func (p *Proxy) Tested() bool {
 	return p.seen
 }
 
-// begin gives the context of a request or a tunnel, or false while the sandbox is stopped.
+// begin waits for a place, then gives the context of a request or a tunnel, or false while the sandbox is stopped.
 func (p *Proxy) begin(ctx context.Context) (context.Context, context.CancelFunc, bool) {
+	select {
+	case p.flying <- struct{}{}:
+	case <-ctx.Done():
+		return nil, nil, false
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.stopped {
+		<-p.flying
 		return nil, nil, false
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	unlink := context.AfterFunc(p.running, cancel)
-	return ctx, func() { unlink(); cancel() }, true
+	return ctx, sync.OnceFunc(func() { unlink(); cancel(); <-p.flying }), true
 }
 
 var errStopped = errors.New("a forbidden value was found in a request of this sandbox: its traffic is stopped until its owner looks and resumes it")
@@ -198,7 +213,10 @@ func forSandbox(err error) error {
 	return errors.New("the server was not found, cannot be reached or ended the connection")
 }
 
-func refuse(w http.ResponseWriter, status int, why error) {
+func refuse(w http.ResponseWriter, r *http.Request, status int, why error) {
+	if r.ProtoMajor == 1 && r.ContentLength != 0 {
+		w.Header().Set("Connection", "close") // or Go's server waits for the body before it answers
+	}
 	http.Error(w, "keyless-agent-vm: "+why.Error(), status)
 }
 
@@ -208,7 +226,7 @@ func (p *Proxy) serveOuter(w http.ResponseWriter, r *http.Request) {
 	if sum := sha256.Sum256([]byte(password)); subtle.ConstantTimeCompare(sum[:], p.password[:]) != 1 {
 		p.Log.Info("refused", "why", "no password of the sandbox")
 		w.Header().Set("Proxy-Authenticate", `Basic realm="keyless-agent-vm"`)
-		refuse(w, http.StatusProxyAuthRequired, errors.New("this proxy is for its own sandbox"))
+		refuse(w, r, http.StatusProxyAuthRequired, errors.New("this proxy is for its own sandbox"))
 		return
 	}
 	r.Header.Del("Proxy-Authorization")
@@ -218,13 +236,14 @@ func (p *Proxy) serveOuter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Scheme != "http" || r.URL.Host == "" {
-		refuse(w, http.StatusBadRequest, errors.New("this is a proxy: it takes the full URL of a plain HTTP request, or CONNECT"))
+		p.Log.Info("refused", "why", "not a request to a proxy")
+		refuse(w, r, http.StatusBadRequest, errors.New("this is a proxy: it takes the full URL of a plain HTTP request, or CONNECT"))
 		return
 	}
 	host, port, err := split(r.URL.Host, 80)
 	if err != nil {
 		p.Log.Info("refused", "why", err.Error())
-		refuse(w, http.StatusBadRequest, err)
+		refuse(w, r, http.StatusBadRequest, err)
 		return
 	}
 	p.serve(w, r, "http", host, port)
@@ -251,13 +270,13 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	host, port, err := split(r.Host, 443)
 	if err != nil {
 		p.Log.Info("refused", "why", err.Error())
-		refuse(w, http.StatusBadRequest, err)
+		refuse(w, r, http.StatusBadRequest, err)
 		return
 	}
 	ctx, end, ok := p.begin(context.WithoutCancel(r.Context()))
 	if !ok {
 		p.Log.Info("refused", "why", "stopped")
-		refuse(w, http.StatusForbidden, errStopped)
+		refuse(w, r, http.StatusForbidden, errStopped)
 		return
 	}
 	var server net.Conn
@@ -266,7 +285,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		if server, err = p.dialHost(ctx, host, port); err != nil {
 			end()
 			p.Log.Info("failed", "host", p.shown(host), "port", port, "method", "CONNECT", "why", p.shown(err.Error()))
-			refuse(w, http.StatusBadGateway, forSandbox(err))
+			refuse(w, r, http.StatusBadGateway, forSandbox(err))
 			return
 		}
 	}
@@ -286,7 +305,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		end()
 	case whole:
 		p.Log.Info("passed", "host", p.shown(host), "port", port, "method", "CONNECT", "status", http.StatusOK)
-		pass(ctx, client, server)
+		pass(ctx, client, server, halfTime)
 		end()
 	default:
 		end() // a stop leaves this connection open: it refuses each request in it, and says why
@@ -304,21 +323,23 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// pass copies both ways until one side ends or the sandbox is stopped.
-func pass(ctx context.Context, client, server net.Conn) {
+// pass copies both ways until both sides end, one stays silent for wait after the other ended, or the sandbox is stopped.
+func pass(ctx context.Context, client, server net.Conn, wait time.Duration) {
 	defer shut(client)
 	defer server.Close() //nolint:errcheck // the end
 	defer context.AfterFunc(ctx, func() { shut(client); shut(server) })()
 	var both sync.WaitGroup
+	var half atomic.Bool // one side is done
 	for _, way := range [][2]net.Conn{{client, server}, {server, client}} {
 		both.Go(func() {
-			_, _ = io.Copy(way[1], way[0])
-			if half, ok := way[1].(interface{ CloseWrite() error }); ok {
-				_ = half.CloseWrite()
+			_, _ = io.Copy(way[1], &patient{way[0], &half, wait})
+			if side, ok := way[1].(interface{ CloseWrite() error }); ok {
+				_ = side.CloseWrite()
 			} else {
 				_ = way[1].Close()
 			}
-			_ = way[1].SetReadDeadline(time.Now().Add(halfTime)) // a side that is gone looks like one that is done
+			half.Store(true)
+			_ = way[1].SetReadDeadline(time.Now().Add(wait)) // a side that is gone looks like one that is done
 		})
 	}
 	both.Wait()
@@ -330,7 +351,7 @@ func (p *Proxy) serveInner(w http.ResponseWriter, r *http.Request) {
 	host, port, err := split(r.Host, 443)
 	if err != nil || host != t.host || port != t.port && port != 443 {
 		p.Log.Info("refused", "why", "a request for another host than its tunnel's") // no name: it was not checked
-		refuse(w, http.StatusMisdirectedRequest, errors.New("the request's host is not the one the connection was opened to"))
+		refuse(w, r, http.StatusMisdirectedRequest, errors.New("the request's host is not the one the connection was opened to"))
 		return
 	}
 	p.serve(w, r, "https", t.host, t.port)
@@ -342,7 +363,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host strin
 	ctx, end, ok := p.begin(r.Context())
 	if !ok { // nothing is looked at, so that nothing can be learnt from a stopped proxy
 		p.Log.Info("refused", "why", "stopped")
-		refuse(answer, http.StatusForbidden, errStopped)
+		refuse(answer, r, http.StatusForbidden, errStopped)
 		return
 	}
 	defer end()
@@ -357,8 +378,19 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host strin
 		r.URL.Host = bracket(host)
 	}
 	r.Host = r.URL.Host
+	if r.URL.Path == "" && r.URL.Opaque == "" {
+		r.URL.Path = "/" // http://example.com is http://example.com/
+	}
 	give, err := p.admit(answer, r, rule, host, port)
 	defer give()
+	var found *values.Found
+	if errors.As(err, &found) {
+		p.stop(found) // before anything else
+	} else if ctx.Err() != nil {
+		p.Log.Info("refused", "why", "stopped, or left by the client")
+		refuse(answer, r, http.StatusForbidden, errStopped)
+		return
+	}
 	// The line is written once the request is judged: a value that is looked for only to hide it from the log would let the
 	// sandbox test its guesses without being stopped.
 	line := []any{"host", p.shown(host), "port", port, "method", p.shown(method(r.Method)), "url_bytes", len(r.RequestURI)}
@@ -366,17 +398,12 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host strin
 		line = append(line, "path", p.shown(path))
 	}
 	if err != nil {
-		var found *values.Found
-		if errors.As(err, &found) {
-			p.stop(found)
+		if found != nil {
 			line = append(line, "list_line", found.Line, "where", found.Where)
 			err = errStopped
 		}
 		p.Log.Info("refused", append(line, "why", err.Error())...)
-		if r.ProtoMajor == 1 && r.ContentLength != 0 {
-			w.Header().Set("Connection", "close") // or Go's server waits for the body before it answers
-		}
-		refuse(answer, http.StatusForbidden, err)
+		refuse(answer, r, http.StatusForbidden, err)
 		return
 	}
 	line = append(line, "sent_bytes", max(r.ContentLength, 0), "held_ms", time.Since(start).Milliseconds())
@@ -437,7 +464,7 @@ func (p *Proxy) admit(w http.ResponseWriter, r *http.Request, rule *Rule, host s
 	}
 	dropHop(r.Header)
 	switch {
-	case rule == nil && port < 1024 && port != 80 && port != 443:
+	case (rule == nil || rule.Plain) && port < 1024 && port != 80 && port != 443:
 		return none, errors.New("only the ports 80, 443 and from 1024 speak HTTP")
 	case rule == nil:
 		return none, admitRead(r)
@@ -456,6 +483,10 @@ func (p *Proxy) admit(w http.ResponseWriter, r *http.Request, rule *Rule, host s
 func (p *Proxy) turn(ctx context.Context) (func(), error) {
 	select {
 	case p.checks <- struct{}{}:
+		if ctx.Err() != nil { // both were ready: nothing is compared after a stop
+			<-p.checks
+			return nil, errStopped
+		}
 		return func() { <-p.checks }, nil
 	case <-ctx.Done():
 		return nil, errStopped
@@ -497,8 +528,17 @@ func (p *Proxy) holdBody(w http.ResponseWriter, r *http.Request, encoding string
 	give := sync.OnceFunc(func() { p.held.give(size) })
 	control := http.NewResponseController(w)
 	_ = control.SetReadDeadline(time.Now().Add(bodyTime))
+	ended := make(chan struct{})
+	waiting := context.AfterFunc(r.Context(), func() {
+		defer close(ended)
+		_ = control.SetReadDeadline(time.Unix(1, 0)) // a stop does not wait for the rest of the body
+	})
 	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, size))
-	_ = control.SetReadDeadline(time.Time{})
+	if waiting() {
+		_ = control.SetReadDeadline(time.Time{})
+	} else {
+		<-ended
+	}
 	if err != nil {
 		return give, large
 	}
@@ -518,7 +558,7 @@ func (p *Proxy) selfTest(w http.ResponseWriter, r *http.Request) {
 	defer p.mu.Unlock()
 	value := r.Header.Get("X-Self-Test")
 	if p.test == "" || subtle.ConstantTimeCompare([]byte(value), []byte(p.test)) != 1 {
-		refuse(w, http.StatusForbidden, errors.New("this is not the self-test's value"))
+		refuse(w, r, http.StatusForbidden, errors.New("this is not the self-test's value"))
 		return
 	}
 	p.seen = true

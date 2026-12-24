@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // tunnel is a connection opened with CONNECT, to a host that cannot change.
@@ -70,10 +72,22 @@ func (t *tunnels) Addr() net.Addr { return &net.TCPAddr{} }
 type limited struct {
 	net.Listener
 	slots chan struct{}
+	once  sync.Once
+	done  chan struct{}
+}
+
+// Close also ends an Accept that waits for a place: Go's server waits for it before it closes the connections.
+func (l *limited) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return l.Listener.Close()
 }
 
 func (l *limited) Accept() (net.Conn, error) {
-	l.slots <- struct{}{}
+	select {
+	case l.slots <- struct{}{}:
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
 	c, err := l.Listener.Accept()
 	if err != nil {
 		<-l.slots
@@ -93,6 +107,20 @@ func (s *slot) Close() error {
 }
 
 func (s *slot) CloseWrite() error { return s.Conn.(interface{ CloseWrite() error }).CloseWrite() }
+
+// patient is a side of a tunnel. Once the other is done, it may stay silent for wait only.
+type patient struct {
+	net.Conn
+	half *atomic.Bool
+	wait time.Duration
+}
+
+func (p *patient) Read(b []byte) (int, error) {
+	if p.half.Load() {
+		_ = p.SetReadDeadline(time.Now().Add(p.wait))
+	}
+	return p.Conn.Read(b)
+}
 
 // budget is the memory that all the bodies held at one time share.
 type budget struct {

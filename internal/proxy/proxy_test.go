@@ -584,7 +584,7 @@ func TestConnectionsAreBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer inner.Close() //nolint:errcheck // the end
-	l := &limited{inner, make(chan struct{}, 1)}
+	l := &limited{Listener: inner, slots: make(chan struct{}, 1), done: make(chan struct{})}
 	accepted := make(chan net.Conn, 2)
 	go func() {
 		for range 2 {
@@ -755,5 +755,202 @@ func TestAuthority(t *testing.T) {
 		if _, err := LoadAuthority(pair[0], pair[1]); err == nil {
 			t.Error("a broken authority is accepted")
 		}
+	}
+}
+
+// What a sandbox sends after a stop is never compared with the values, nor told apart: it could test its guesses.
+func TestAfterStop(t *testing.T) {
+	l := newLab(t, nil)
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 200 {
+		if _, err := l.turn(ended); err == nil {
+			t.Fatal("something is checked after a stop")
+		}
+	}
+	var waiting []net.Conn
+	for range 3 {
+		c, err := net.Dial("tcp", l.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer shut(c)
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		if _, err := fmt.Fprintf(c, "POST http://mcp.example.com/ HTTP/1.1\r\nHost: mcp.example.com\r\nProxy-Authorization: Basic %s\r\nContent-Length: %d\r\n\r\n",
+			base64.StdEncoding.EncodeToString([]byte("sandbox:"+password)), len(value)); err != nil {
+			t.Fatal(err)
+		}
+		waiting = append(waiting, c)
+	}
+	left := func() int64 {
+		l.held.mu.Lock()
+		defer l.held.mu.Unlock()
+		return l.held.left
+	}
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for range 500 {
+			if ok() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("%s: never", what)
+	}
+	until("the bodies are waited for", func() bool { return left() == 4*l.MaxBody-3*int64(len(value)) })
+	if status, _ := l.send("GET", "https://example.com/?q="+value, ""); status != 403 {
+		t.Fatalf("not stopped: %d", status)
+	}
+	until("a stop frees the bodies still on their way", func() bool { return left() == 4*l.MaxBody })
+	var answers []string
+	for i, c := range waiting {
+		_, _ = io.WriteString(c, []string{value, "zone-of-guess", "zone-of-other"}[i])
+		answer, err := http.ReadResponse(bufio.NewReader(c), nil) //nolint:bodyclose // the connection is closed above
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, _ := io.ReadAll(answer.Body)
+		answers = append(answers, fmt.Sprint(answer.StatusCode, string(text)))
+	}
+	if answers[0] != answers[1] || answers[1] != answers[2] || !strings.HasPrefix(answers[0], "403") || !strings.Contains(answers[0], errStopped.Error()) {
+		t.Errorf("a right guess is told apart: %q", answers)
+	}
+	if n := strings.Count(l.log.String(), "list_line"); n != 1 {
+		t.Errorf("%d requests were compared with the values", n)
+	}
+}
+
+func TestCloseWhenFull(t *testing.T) {
+	l := newLab(t, nil)
+	for range maxConns {
+		c, err := net.Dial("tcp", l.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer shut(c)
+	}
+	time.Sleep(100 * time.Millisecond) // until Accept waits for a place
+	done := make(chan struct{})
+	go func() { _ = l.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("a sandbox that holds every connection keeps the proxy from closing")
+	}
+}
+
+func TestWorkIsBounded(t *testing.T) {
+	l := newLab(t, nil)
+	var ends []context.CancelFunc
+	for range maxFlying {
+		_, end, ok := l.begin(t.Context())
+		if !ok {
+			t.Fatal("refused below the limit")
+		}
+		ends = append(ends, end)
+	}
+	soon, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, _, ok := l.begin(soon); ok {
+		t.Error("no limit")
+	}
+	for _, end := range ends {
+		end()
+		end() // twice is once
+	}
+	if len(l.flying) != 0 {
+		t.Errorf("%d places are lost", len(l.flying))
+	}
+	if status, _ := l.send("GET", "https://example.com/", ""); status != 200 {
+		t.Errorf("%d", status)
+	}
+}
+
+func TestSmallThings(t *testing.T) {
+	l := newLab(t, nil)
+	if _, status := l.raw("GET http://example.com HTTP/1.1\r\nHost: example.com\r\nAUTH\r\n\r\n"); status != 200 {
+		t.Errorf("a URL with no path: %d", status)
+	}
+	if got := l.received(); len(got) != 1 || got[0].RequestURI != "/" {
+		t.Errorf("sent as %v", got)
+	}
+	for _, port := range []string{"22", "25"} {
+		if status, _ := l.send("POST", "http://mcp.example.com:"+port+"/", "x"); status != 403 {
+			t.Errorf("port %s of a write host: %d", port, status)
+		}
+	}
+	// Refused before a body that never comes.
+	if _, status := l.raw("POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 9\r\n\r\n"); status != 407 {
+		t.Errorf("no password: %d", status)
+	}
+	l.stop(&values.Found{Line: 1})
+	if _, status := l.raw("POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nAUTH\r\nContent-Length: 9\r\n\r\n"); status != 403 {
+		t.Errorf("stopped: %d", status)
+	}
+}
+
+// A request that a stop overtakes on its way to the server gets the same answer as the others.
+func TestStopOvertakes(t *testing.T) {
+	l := newLab(t, nil)
+	l.connect = func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
+		l.stop(&values.Found{Line: 1})
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if status, body := l.send("GET", "https://example.com/", ""); status != 403 || !strings.Contains(body, errStopped.Error()) {
+		t.Errorf("%d %s", status, body)
+	}
+}
+
+// pair gives both ends of a connection.
+func pair(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close() //nolint:errcheck // one connection is enough
+	a, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { shut(a); shut(b) })
+	return a, b
+}
+
+func TestHalfDone(t *testing.T) {
+	client, near := pair(t)
+	far, server := pair(t)
+	const wait = 300 * time.Millisecond
+	ended := make(chan struct{})
+	go func() { pass(t.Context(), near, far, wait); close(ended) }()
+	_ = client.(*net.TCPConn).CloseWrite()
+	go func() { // slower in all than wait, never silent for that long
+		for range 6 {
+			_, _ = server.Write([]byte("x"))
+			time.Sleep(wait / 3)
+		}
+	}()
+	if b, _ := io.ReadAll(client); string(b) != "xxxxxx" {
+		t.Errorf("a download is cut: %q", b)
+	}
+	select {
+	case <-ended: // the server went silent, and never closed
+	case <-time.After(5 * time.Second):
+		t.Error("a silent server holds the tunnel")
+	}
+	client, near = pair(t)
+	far, _ = pair(t)
+	ended = make(chan struct{})
+	go func() { pass(t.Context(), near, far, wait); close(ended) }()
+	shut(client)
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Error("a server that never said a word holds the tunnel")
 	}
 }
