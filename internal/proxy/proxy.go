@@ -3,7 +3,6 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
@@ -58,12 +57,11 @@ type Config struct {
 // Proxy is the only way out of one sandbox.
 type Proxy struct {
 	Config
-	password [sha256.Size]byte
-	forward  *httputil.ReverseProxy
-	outer    *http.Server // what the sandbox speaks to
-	inner    *http.Server // what is in the tunnels it opens, decrypted
-	tunnels  *tunnels
-	connect  func(context.Context, netip.AddrPort) (net.Conn, error)
+	forward *httputil.ReverseProxy
+	outer   *http.Server // what the sandbox speaks to
+	inner   *http.Server // what is in the tunnels it opens, decrypted
+	tunnels *tunnels
+	connect func(context.Context, netip.AddrPort) (net.Conn, error)
 
 	held   *budget       // by the bodies being checked or sent
 	flying chan struct{} // the requests and tunnels at work at one time
@@ -84,7 +82,7 @@ func New(c Config) (*Proxy, error) {
 		return nil, errors.New("the proxy misses a part of its config")
 	}
 	p := &Proxy{
-		Config: c, password: sha256.Sum256([]byte(c.Password)), stopped: c.Stopped,
+		Config: c, stopped: c.Stopped,
 		tunnels: &tunnels{ready: make(chan net.Conn), closed: make(chan struct{})},
 		held:    &budget{left: 4 * c.MaxBody, freed: make(chan struct{})},
 		flying:  make(chan struct{}, maxFlying), checks: make(chan struct{}, max(1, runtime.NumCPU()/4)),
@@ -237,7 +235,7 @@ func refuse(w http.ResponseWriter, r *http.Request, status int, why error) {
 // serveOuter takes what the sandbox sends to its proxy: plain HTTP requests, and the tunnels of everything else.
 func (p *Proxy) serveOuter(w http.ResponseWriter, r *http.Request) {
 	_, password, _ := (&http.Request{Header: http.Header{"Authorization": r.Header["Proxy-Authorization"]}}).BasicAuth()
-	if sum := sha256.Sum256([]byte(password)); subtle.ConstantTimeCompare(sum[:], p.password[:]) != 1 {
+	if subtle.ConstantTimeCompare([]byte(password), []byte(p.Password)) != 1 { // its length is no secret
 		p.Log.Info("refused", "why", "no password of the sandbox")
 		w.Header().Set("Proxy-Authenticate", `Basic realm="keyless-agent-vm"`)
 		refuse(w, r, http.StatusProxyAuthRequired, errors.New("this proxy is for its own sandbox"))

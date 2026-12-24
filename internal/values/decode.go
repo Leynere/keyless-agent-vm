@@ -104,8 +104,8 @@ func hex(b []byte, at, digits int) (rune, bool) {
 	if at+digits > len(b) {
 		return 0, false
 	}
-	n, err := strconv.ParseUint(string(b[at:at+digits]), 16, 32)
-	return rune(n), err == nil //nolint:gosec // four digits at most
+	n, err := strconv.ParseUint(string(b[at:at+digits]), 16, 16) // four digits at most
+	return rune(n), err == nil
 }
 
 // unwide drops zeros, which makes UTF-16 read like the rest.
