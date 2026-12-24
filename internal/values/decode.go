@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"regexp"
+	"slices"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -163,9 +164,9 @@ func latin(b []byte) []byte {
 
 // unbase64 decodes every stretch of b that can be base64 and is long enough, from each of the four places where a group can
 // start: what comes just before, such as a path, reads like base64 too. A line can be cut anywhere and the next one indented,
-// as in PEM and YAML.
-func unbase64(b []byte, shortest int, each func([]byte) bool) {
-	run, cut := make([]byte, 0, 256), false
+// as in PEM and YAML. It also says of each whether it is a file that cannot be read, from the stretch's own start.
+func unbase64(b []byte, shortest int, each func(plain []byte, packed bool) bool) {
+	run, cut, line := make([]byte, 0, 256), false, 0 // line is the length of the stretch's first one
 	for i := 0; i <= len(b); i++ {
 		if i < len(b) {
 			c := b[i]
@@ -181,6 +182,9 @@ func unbase64(b []byte, shortest int, each func([]byte) bool) {
 				run = append(run, '/')
 				continue
 			case cut:
+				if line == 0 {
+					line = len(run)
+				}
 				continue
 			}
 		}
@@ -192,11 +196,25 @@ func unbase64(b []byte, shortest int, each func([]byte) bool) {
 				}
 				plain := make([]byte, base64.RawStdEncoding.DecodedLen(len(group)))
 				n, _ := base64.RawStdEncoding.Decode(plain, group)
-				if each(plain[:n]) {
+				if each(plain[:n], from == 0 && packed(run, line, plain[:n])) {
 					return
 				}
 			}
 		}
-		run = run[:0]
+		run, line = run[:0], 0
 	}
+}
+
+// archives are how compressed files start.
+var archives = []string{"\x1f\x8b\x08", "PK\x03\x04", "BZh9", "\xfd7zXZ\x00", "\x28\xb5\x2f\xfd", "7z\xbc\xaf\x27\x1c", "%PDF-"}
+
+// packed says whether a stretch of base64 is a file that is not text: an archive, or anything else from a size that keys,
+// signatures and icons do not reach. A list of words or of hex numbers, one on each line, is not base64.
+func packed(run []byte, line int, plain []byte) bool {
+	const large, wrapped = 4 << 10, 60 // PEM cuts its lines at 64 characters, MIME at 76
+	if slices.ContainsFunc(archives, func(start string) bool { return bytes.HasPrefix(plain, []byte(start)) }) {
+		return true
+	}
+	return len(plain) >= large && (line == 0 || line >= wrapped) && !utf8.Valid(plain) &&
+		bytes.ContainsAny(run, "GHIJKLMNOPQRSTUVWXYZ") && bytes.ContainsAny(run, "ghijklmnopqrstuvwxyz")
 }

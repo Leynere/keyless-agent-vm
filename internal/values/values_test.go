@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -61,6 +62,15 @@ func percent(s string) string {
 }
 
 func wrap(s string) string { return strings.Join(strings.SplitAfter(s, "Z"), "\r\n") }
+
+// folded cuts base64 as PEM does.
+func folded(s string) string {
+	var b strings.Builder
+	for ; len(s) > 64; s = s[64:] {
+		b.WriteString(s[:64] + "\n")
+	}
+	return b.String() + s
+}
 
 func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 
@@ -272,6 +282,62 @@ func TestBody(t *testing.T) {
 	} {
 		if err := l.Body(encoding, body, 1000, false); err != nil {
 			t.Errorf("%q: %v", encoding, err)
+		}
+	}
+}
+
+// A file sent in base64 is refused like the file itself, and what only looks like one passes.
+func TestPacked(t *testing.T) {
+	l := list(t)
+	random := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // the same noise at each run
+	noise := func(size int) string {
+		b := make([]byte, size)
+		for i := range b {
+			b[i] = byte(random.Uint32()) //nolint:gosec // its low bits
+		}
+		return string(b)
+	}
+	digests := func(encode func(string) string, size int) string {
+		var lines strings.Builder
+		for range 400 {
+			lines.WriteString(encode(noise(size)) + "\n")
+		}
+		return lines.String()
+	}
+	archive := string(squeeze(t, "gzip", strings.Repeat("it is zone-of-tests, ", 50)))
+	large := noise(5000)
+	quoted, err := json.Marshal(map[string]string{"content": folded(b64(large))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"an archive": b64(archive), "in JSON": `{"blob":"` + b64(archive) + `"}`, "for a URL": `{"blob":"` + b64url(archive) + `"}`,
+		"in a form": "blob=" + url.QueryEscape(b64(archive)), "in a data URL": "src=data:application/zip;base64," + b64("PK\x03\x04"+noise(40)),
+		"a PDF": b64("%PDF-1.7\n" + noise(40)), "a large binary file": `{"a":"` + b64(large) + `"}`, "on several lines": folded(b64(large)), "on several lines, in JSON": string(quoted),
+		"after names on lines": digests(b64url, 5) + `"` + b64(large) + `"`,
+	} {
+		var u *Unreadable
+		if err := l.Body("", []byte(body), 1<<20, false); !errors.As(err, &u) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err := l.Body("gzip", squeeze(t, "gzip", body+strings.Repeat(" and more", 500)), 1<<20, false); !errors.As(err, &u) { // more: or it would leave as it is
+			t.Errorf("%s, compressed: %v", name, err)
+		}
+		if err := l.Body("", []byte(body), 1<<20, true); err != nil {
+			t.Errorf("%s, allowed: %v", name, err)
+		}
+		var f *Found
+		if err := l.Body("", []byte(body+" zone-of-tests"), 1<<20, false); !errors.As(err, &f) {
+			t.Errorf("%s, with a value next to it: %v", name, err)
+		}
+	}
+	for name, body := range map[string]string{
+		"a signature": b64(noise(512)), "a certificate": "-----BEGIN CERTIFICATE-----\n" + folded(b64(noise(1500))) + "\n-----END CERTIFICATE-----\n", "an icon": b64("\x89PNG" + noise(2000)),
+		"a large text": b64(strings.Repeat("some code; \u00e9 ", 1000)), "digests in hex": digests(func(s string) string { return fmt.Sprintf("%x", s) }, 32),
+		"names, one on each line": digests(b64url, 15),
+	} {
+		if err := l.Body("", []byte(body), 1<<20, false); err != nil {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }

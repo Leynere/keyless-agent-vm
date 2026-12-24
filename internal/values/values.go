@@ -91,15 +91,21 @@ func (e *Unreadable) Error() string {
 // base64. A value is not looked for when its entry names one of the services the request goes to. For a service where what
 // is written can become public, such as GitHub, the caller names none.
 func (l *List) Check(where string, content []byte, to ...string) error {
+	_, err := l.check(where, content, to)
+	return err
+}
+
+// check also says whether the content holds, in base64, a file that cannot be read.
+func (l *List) check(where string, content []byte, to []string) (packed bool, err error) {
 	s := search{List: l, to: to, left: effort(content)}
 	s.find(content, 0)
 	switch {
 	case s.found > 0:
-		return &Found{s.found, where}
+		return s.packed, &Found{s.found, where}
 	case s.left < 0:
-		return errTangled
+		return s.packed, errTangled
 	}
-	return nil
+	return s.packed, nil
 }
 
 // Holds says whether a text holds a value, whatever it is sent to, or cannot be read whole: for the log. It always looks to
@@ -121,10 +127,11 @@ func effort(content []byte) int { return 1<<20 + 50*len(content) }
 
 type search struct {
 	*List
-	to    []string
-	all   bool // go on after the first value
-	left  int  // of the effort
-	found int  // the line of a value, or 0
+	to     []string
+	all    bool // go on after the first value
+	left   int  // of the effort
+	found  int  // the line of a value, or 0
+	packed bool // a file that cannot be read was there, in base64
 }
 
 func (s *search) over() bool { return s.left < 0 || s.found > 0 && !s.all }
@@ -182,30 +189,32 @@ func (s *search) decode(b []byte, each func([]byte)) {
 	if s.over() {
 		return
 	}
-	unbase64(b, s.length*4/3, func(plain []byte) bool { // three bytes make four characters
+	unbase64(b, s.length*4/3, func(plain []byte, packed bool) bool { // three bytes make four characters
+		s.packed = s.packed || packed
 		each(plain)
 		return s.over()
 	})
 }
 
-// Body checks the body of a request once decompressed as its Content-Encoding says. One that is not text could hide a
-// value: it is refused as Unreadable, unless allow says that this sandbox may send it (network.unreadable), and looked
-// through all the same.
+// Body checks the body of a request once decompressed as its Content-Encoding says. One that is not text, or that holds an
+// archive or a large binary file in base64, could hide a value: it is refused as Unreadable, unless allow says that this
+// sandbox may send it (network.unreadable), and looked through all the same.
 func (l *List) Body(encoding string, body []byte, limit int64, allow bool, to ...string) error {
 	plain, err := decompress(encoding, body, limit)
 	if err == nil && (!utf8.Valid(plain) || bytes.IndexByte(plain, 0) >= 0) {
 		err = &Unreadable{"it is not text"}
 	}
-	if err := l.Check("body", body, to...); err != nil {
-		return err
+	packed, wrong := l.check("body", body, to)
+	if wrong == nil && !bytes.Equal(body, plain) {
+		packed, wrong = l.check("body", plain, to)
 	}
-	if !bytes.Equal(body, plain) {
-		if err := l.Check("body", plain, to...); err != nil {
-			return err
-		}
-	}
-	if allow {
+	switch {
+	case wrong != nil:
+		return wrong
+	case allow:
 		return nil
+	case err == nil && packed:
+		return &Unreadable{"it holds an archive or a binary file, in base64"}
 	}
 	return err
 }
