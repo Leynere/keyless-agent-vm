@@ -36,6 +36,7 @@ type fake struct {
 	archive []byte // on Windows, or to be hostile, what a tar answers
 	failed  error  // and how it ends
 	hangs   bool   // commands never end by themselves
+	hanging string // the call that never ends by itself
 	onRun   func(script string)
 }
 
@@ -66,7 +67,10 @@ func (f *fake) Create(_ context.Context, vm string, _ *config.Sandbox) error {
 	return os.MkdirAll(filepath.Join(f.root, vm), 0o700)
 }
 
-func (f *fake) Start(_ context.Context, vm string) error {
+func (f *fake) Start(ctx context.Context, vm string) error {
+	if err := f.hang(ctx, "start"); err != nil {
+		return err
+	}
 	if err := f.call("start"); err != nil {
 		return err
 	}
@@ -74,7 +78,10 @@ func (f *fake) Start(_ context.Context, vm string) error {
 	return nil
 }
 
-func (f *fake) Stop(_ context.Context, vm string) error {
+func (f *fake) Stop(ctx context.Context, vm string) error {
+	if err := f.hang(ctx, "stop"); err != nil {
+		return err
+	}
 	if err := f.call("stop"); err != nil {
 		return err
 	}
@@ -98,7 +105,17 @@ func (f *fake) States(context.Context) (map[string]runtime.State, error) {
 	return out, f.call("states")
 }
 
-func (f *fake) Audit(context.Context, string) error { return f.call("audit") }
+func (f *fake) Audit(ctx context.Context, _ string) error {
+	return errors.Join(f.hang(ctx, "audit"), f.call("audit"))
+}
+
+func (f *fake) hang(ctx context.Context, call string) error {
+	if f.hanging != call {
+		return nil
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
 
 func (f *fake) Terminal(context.Context, string, ...string) error { return f.call("terminal") }
 
@@ -194,7 +211,7 @@ func newLab(t *testing.T) *lab {
 			return nil
 		}},
 	}
-	l.Patience.Check, l.Patience.Collect = time.Minute, time.Minute
+	l.Patience.Start, l.Patience.Check, l.Patience.Collect, l.Patience.Stop = time.Minute, time.Minute, time.Minute, time.Minute
 	l.config(t, "dev", 2)
 	return l
 }
@@ -532,6 +549,24 @@ func TestHangs(t *testing.T) {
 	}
 }
 
+// Nor does one that never starts, or never stops.
+func TestHangingRuntime(t *testing.T) {
+	for _, call := range []string{"start", "audit", "stop"} {
+		l, ctx := newLab(t), t.Context()
+		if err := errors.Join(l.Manager.Create(ctx, "dev"), l.Manager.Stop(ctx, "dev")); err != nil {
+			t.Fatal(err)
+		}
+		l.hanging = call
+		l.Patience.Start, l.Patience.Stop = 20*time.Millisecond, 20*time.Millisecond
+		if err := l.Destroy(ctx, "dev", false); err == nil || len(l.vms) != 1 {
+			t.Errorf("%s hangs: %v", call, err)
+		}
+		if err := l.Destroy(ctx, "dev", true); err != nil || len(l.vms) != 0 {
+			t.Errorf("%s hangs, forced: %v", call, err)
+		}
+	}
+}
+
 // Between what destroy looked at and the end of the VM, nothing happens in it unseen.
 func TestWorkAfterDestroyBegan(t *testing.T) {
 	l, ctx := newLab(t), t.Context()
@@ -561,6 +596,23 @@ func TestWorkAfterDestroyBegan(t *testing.T) {
 	if err := l.Destroy(ctx, "dev", false); err != nil || checks != 0 || len(l.vms) > 0 {
 		t.Errorf("%v, %d", err, checks)
 	}
+	// A forced destroy that collected nothing and did not end, then a stop: the next one looks at the VM.
+	l.fail = ""
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	l.token(t)
+	l.archive, l.fail = pack(t, "a", tar.TypeSymlink), "revoke"
+	if err := l.Destroy(ctx, "dev", true); err == nil {
+		t.Fatal("a token that is not revoked is forgotten")
+	}
+	checks, l.fail, l.archive = 0, "", nil
+	if err := l.Manager.Stop(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Destroy(ctx, "dev", false); err != nil || checks == 0 {
+		t.Errorf("deleted without a look: %v", err)
+	}
 }
 
 // A start that was killed leaves a VM that nobody has checked.
@@ -575,6 +627,15 @@ func TestUnchecked(t *testing.T) {
 	}
 	l.budget = -1
 	l.vms[filepath.Base(l.home(t))] = runtime.Running
+	for range 2 { // killed at start, then stopped and started outside the CLI
+		if l.Manager.Terminal(ctx, "dev") == nil {
+			t.Error("it is used all the same")
+		}
+		if err := errors.Join(l.Manager.Start(ctx, "dev"), l.Manager.Stop(ctx, "dev")); err != nil {
+			t.Fatal(err)
+		}
+		l.vms[filepath.Base(l.home(t))] = runtime.Running
+	}
 	if _, err := l.CopyOut(ctx, "dev", "x"); err == nil || l.Manager.Terminal(ctx, "dev") == nil {
 		t.Error("it is used all the same")
 	}
@@ -655,7 +716,7 @@ func TestScripts(t *testing.T) {
 	in(clone + "rm new; git tag -a -m x fetched HEAD; git push -q --tags origin 2>/dev/null")
 	check("")
 	in(clone + "git checkout -q --detach; git commit -q --allow-empty -m w; git tag mine; git checkout -q -")
-	check("tagged commits not pushed")
+	check("commits not pushed")
 	in(clone + "git tag -d mine >/dev/null; git checkout -q other; git commit -q --allow-empty -m v; git checkout -q -; echo 0123 > .git/refs/heads/broken")
 	check("cannot be read by git")
 	in(clone + "rm .git/refs/heads/broken; git push -q --all origin 2>/dev/null")
@@ -664,8 +725,35 @@ func TestScripts(t *testing.T) {
 	in(`git clone -q "$HOME/remote" "$HOME/other"; cd "$HOME/other"; git checkout -q --detach; git commit -q --allow-empty -m r; git tag release; git push -q --tags origin 2>/dev/null; ` + clone + "git fetch -q --tags")
 	check("")
 	in(`git clone -q --bare "$HOME/remote" "$HOME/work/bare"`)
-	check("./bare: a bare repository")
+	check("./bare: commits not pushed")
 	in(`rm -rf "$HOME/work/bare"`)
+	check("")
+	// Ordinary clones with no work of here: a false alarm teaches to use --force.
+	in(`cd "$HOME/other"; git checkout -q --detach; git commit -q --allow-empty -m pr; git push -q origin HEAD:refs/pull/1/head 2>/dev/null
+cd "$HOME/work"; git clone -q --depth 1 --branch release "file://$HOME/remote" shallow 2>/dev/null
+git clone -q "$HOME/remote" pr 2>/dev/null; cd pr; git fetch -q origin pull/1/head:pr1; git checkout -q pr1; git checkout -q --detach release; git checkout -q -`)
+	check("")
+	in(`cd "$HOME/other"; git checkout -q --detach origin/HEAD 2>/dev/null || git checkout -q --detach; git commit -q --allow-empty -m next; git push -q origin HEAD:refs/heads/moved 2>/dev/null
+cd "$HOME/work"; git clone -q --depth 1 --branch moved "file://$HOME/remote" moves 2>/dev/null
+cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:refs/heads/moved 2>/dev/null; cd "$HOME/work/moves"; git fetch -q --depth 1`)
+	check("")
+	in(`cd "$HOME/work/pr"; mkdir testdata; git init -q --bare testdata/r.git; echo x > testdata/r.git/objects/keep; echo x > testdata/r.git/refs/keep; git add testdata; git commit -q -m fixture; git push -q origin HEAD:refs/heads/fixture 2>/dev/null; git fetch -q`)
+	check("")
+	in(`mkdir "$HOME/work/tree"; cd "$HOME/work/tree"; git clone -q --bare "$HOME/remote" .bare; echo "gitdir: ./.bare" > .git; git config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"; git fetch -q; git worktree add -q one moved 2>/dev/null; rm .git`)
+	check("")
+	in(`cd "$HOME/work/tree/one"; git commit -q --allow-empty -m mine`)
+	check("./tree/one: commits not pushed")
+	in(`cd "$HOME/work/tree/one"; git reset -q --hard HEAD~1; touch new; git add new; git stash -q`)
+	check("a stash")
+	in(`rm -rf "$HOME/work/tree"`)
+	// Work of here, in the same clones.
+	for _, work := range []string{"git commit -q --allow-empty -m x", "git commit -q --allow-empty --amend -m x", "git cherry-pick --allow-empty pr1 >/dev/null", "git revert --no-edit HEAD >/dev/null 2>&1 || git commit -q --allow-empty -m x"} {
+		in(`cd "$HOME/work"; rm -rf again; git clone -q "$HOME/remote" again 2>/dev/null; cd again; git fetch -q origin pull/1/head:pr1; git checkout -q -b mine; git commit -q --allow-empty -m base; git push -q origin HEAD:refs/heads/again --force 2>/dev/null; git fetch -q; ` + work)
+		check("./again: commits not pushed")
+	}
+	in(`rm -rf "$HOME/work/again/.git/logs"`)
+	check("./again: commits not pushed")
+	in(`rm -rf "$HOME/work/again"`)
 	check("")
 	in(`mkdir -p "$HOME/work/$(printf 'x\033[2Jy')"; cd "$HOME/work/x"*; git init -q; touch new`)
 	if err := l.unpushed(ctx, vm); err == nil || strings.ContainsRune(err.Error(), 0x1b) {

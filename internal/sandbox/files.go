@@ -44,29 +44,39 @@ done
 tar -cf - --null --no-recursion -T "$list"
 [ $? -le 1 ]`
 
-	// unpushed gives a line for each clone of ~/work that holds something its remote does not. A tag counts if its commits
-	// were made here: many remotes have tags outside their branches. It does not see what no clone shows: a folder reached
-	// by a link, the commits of a submodule or of a worktree whose folder was deleted.
+	// unpushed gives a line for each clone of ~/work that holds something its remote does not. A commit that no branch of the
+	// remote holds counts if it was made here, which git's own journal (the reflog) says: a tag or a pull request that was
+	// fetched, or a shallow clone, holds others. Without a journal, all count. A bare repository counts too, unless it is a
+	// file of the clone around it, such as a test's. What no clone shows is not seen: a folder reached by a link, the
+	// commits of a submodule or of a worktree whose folder was deleted.
 	unpushed = `[ -d "$HOME/work" ] || exit 0
 cd "$HOME/work" || exit 2
-find . -name .git -prune -exec sh -c '
-d=${1%/.git}
+find . \( -name .git -prune -o -type f -name HEAD \) -exec sh -c '
 g() { git -C "$d" "$@" 2>/dev/null; }
+bad=", cannot be read by git"
 w=
-s=$(g status --porcelain --untracked-files=normal --ignore-submodules=none) || w=", cannot be read by git"
-[ -z "$s" ] || w="$w, changes not committed"
-s=$(g stash list) || w=", cannot be read by git"
+case $1 in
+*/HEAD)
+  d=${1%/HEAD}
+  [ -d "$d/objects" ] && [ -d "$d/refs" ] || exit 0
+  git -C "$d/.." ls-files --error-unmatch -- "${d##*/}/HEAD" >/dev/null 2>&1 && exit 0 ;;
+*)
+  d=${1%/.git}
+  s=$(g status --porcelain --untracked-files=normal --ignore-submodules=none) || w=$bad
+  [ -z "$s" ] || w="$w, changes not committed" ;;
+esac
+s=$(g for-each-ref refs/stash) || w=$bad
 [ -z "$s" ] || w="$w, a stash"
 h=$(g rev-parse -q --verify HEAD)
-s=$(g rev-list -n 1 $h --branches --not --remotes) || w=", cannot be read by git"
+s=$(g rev-list -n 1 $h --branches --tags --not --remotes) || w=$bad
+if [ -n "$s" ] && [ -n "$(g reflog --all -n 1 --format=%H)" ]; then
+  s=$( {
+    g rev-list $h --branches --tags --not --remotes
+    g reflog --all --format="%H %gs" | grep -E "^[0-9a-f]+ (commit|rebase|cherry-pick|am|merge|pull|revert|filter-branch)" | cut -d " " -f 1 | sort -u
+  } | sort | uniq -d | head -n 1)
+fi
 [ -z "$s" ] || w="$w, commits not pushed"
-s=$(g rev-list $h --tags --not --branches --remotes) || w=", cannot be read by git"
-[ -z "$s" ] || s=$( { printf "%s\n" "$s"; g reflog --all --format=%H | sort -u; } | sort | uniq -d | head -n 1)
-[ -z "$s" ] || w="$w, tagged commits not pushed"
 [ -z "$w" ] || printf "%s: %s\n" "$d" "${w#, }"
-' sh {} \; -o -type f -name HEAD -exec sh -c '
-d=${1%/HEAD}
-[ -d "$d/objects" ] && [ -d "$d/refs" ] && printf "%s: a bare repository, not checked\n" "$d"
 ' sh {} \;`
 )
 

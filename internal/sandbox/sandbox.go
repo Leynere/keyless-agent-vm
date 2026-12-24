@@ -29,8 +29,9 @@ type Manager struct {
 	Undo map[string]func(ctx context.Context, id string) error
 	// Transcripts are the agents' own records, collected by destroy: paths under the home folder of the VM's user.
 	Transcripts []string
-	// Patience is how long destroy waits for a VM to answer, which a hostile one may never do.
-	Patience struct{ Check, Collect time.Duration }
+	// Patience is how long destroy waits for a VM to start, to answer, to hand over its transcripts and to stop: a hostile one
+	// may never do it.
+	Patience struct{ Start, Check, Collect, Stop time.Duration }
 	Warn     func(string)
 }
 
@@ -63,9 +64,15 @@ func (m *Manager) create(ctx context.Context, c *config.Sandbox) error {
 func (m *Manager) audit(ctx context.Context, vm string) error {
 	if err := m.Runtime.Audit(ctx, vm); err != nil {
 		// Also when the audit failed because the command was interrupted.
-		return errors.Join(fmt.Errorf("the self-test failed, so the VM is stopped: %w", err), m.Runtime.Stop(context.WithoutCancel(ctx), vm))
+		return errors.Join(fmt.Errorf("the self-test failed, so the VM is stopped: %w", err), m.halt(context.WithoutCancel(ctx), vm))
 	}
 	return nil
+}
+
+func (m *Manager) halt(ctx context.Context, vm string) error {
+	ctx, end := context.WithTimeout(ctx, m.Patience.Stop)
+	defer end()
+	return m.Runtime.Stop(ctx, vm)
 }
 
 // config reads a sandbox's config, from the configs folder only, and has the runtime agree to it.
@@ -135,6 +142,11 @@ func (m *Manager) Stop(ctx context.Context, name string) error {
 		return err
 	}
 	defer f.Close()
+	// Whatever starts it again, it is checked first, and destroy looks at it.
+	f.Checked, f.Collected = false, false
+	if err := f.Save(); err != nil {
+		return err
+	}
 	return m.Runtime.Stop(ctx, f.VM())
 }
 
@@ -238,7 +250,7 @@ func (m *Manager) leave(ctx context.Context, f *manifest.Manifest, force bool) e
 		if f.Collected {
 			return nil
 		}
-		if err := m.start(ctx, f); err != nil {
+		if err := m.wake(ctx, f); err != nil {
 			return err
 		}
 	default:
@@ -260,7 +272,13 @@ func (m *Manager) leave(ctx context.Context, f *manifest.Manifest, force bool) e
 			return err
 		}
 	}
-	return m.Runtime.Stop(ctx, f.VM())
+	return m.halt(ctx, f.VM())
+}
+
+func (m *Manager) wake(ctx context.Context, f *manifest.Manifest) error {
+	ctx, end := context.WithTimeout(ctx, m.Patience.Start)
+	defer end()
+	return m.start(ctx, f)
 }
 
 func (m *Manager) recipients() ([]age.Recipient, error) {
