@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -181,3 +182,15 @@ func (c *counter) Write(b []byte) (int, error) {
 
 // Unwrap lets the server flush each piece of an answer.
 func (c *counter) Unwrap() http.ResponseWriter { return c.ResponseWriter }
+
+// meter counts the bytes of a body as they leave. The transport can still read when the request ends.
+type meter struct {
+	io.ReadCloser
+	bytes atomic.Int64
+}
+
+func (m *meter) Read(b []byte) (int, error) {
+	n, err := m.ReadCloser.Read(b)
+	m.bytes.Add(int64(n))
+	return n, err
+}

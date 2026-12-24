@@ -92,10 +92,12 @@ func check(r *http.Request) error {
 	}
 	writes := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch
 	switch {
-	case r.Method == http.MethodConnect, r.Header.Get("Upgrade") != "", tokens(r.Header["Connection"], "upgrade"):
+	case r.Method == http.MethodConnect, len(r.Header["Upgrade"]) > 0, tokens(r.Header["Connection"], "upgrade"):
 		return errors.New("a connection cannot become another one here, such as a WebSocket")
-	case !writes && (len(r.TransferEncoding) > 0 || r.Header.Get("Expect") != ""), len(r.Trailer) > 0:
+	case !writes && (len(r.TransferEncoding) > 0 || len(r.Header["Expect"]) > 0), len(r.Trailer) > 0:
 		return errors.New("a chunked read, Expect and trailers are not passed on")
+	case len(r.Header["Content-Type"]) > 1: // a rule reads one, and the server could take another
+		return errors.New("a request has one Content-Type")
 	case r.URL.Opaque != "" || !strings.HasPrefix(r.URL.Path, "/"):
 		return errors.New("the request names no path of its host")
 	case r.URL.User != nil:

@@ -318,8 +318,10 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		end()
 	case whole:
 		p.Log.Info("passed", "host", p.shown(host), "port", port, "method", "CONNECT", "status", http.StatusOK)
-		pass(ctx, client, server, halfTime)
+		start := time.Now()
+		sent, received := pass(ctx, client, server, halfTime)
 		end()
+		p.Log.Info("ended", "host", p.shown(host), "port", port, "method", "CONNECT", "sent_bytes", sent, "received_bytes", received, "open_ms", time.Since(start).Milliseconds())
 	default:
 		end() // a stop leaves this connection open: it refuses each request in it, and says why
 		t := &tunnel{Conn: client, host: host, port: port}
@@ -336,16 +338,18 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// pass copies both ways until both sides end, one stays silent for wait after the other ended, or the sandbox is stopped.
-func pass(ctx context.Context, client, server net.Conn, wait time.Duration) {
+// pass copies both ways until both sides end, one stays silent for wait after the other ended, or the sandbox is stopped. It
+// gives the bytes that each side was sent.
+func pass(ctx context.Context, client, server net.Conn, wait time.Duration) (sent, received int64) {
 	defer shut(client)
 	defer shut(server)
 	defer context.AfterFunc(ctx, func() { shut(client); shut(server) })()
 	var both sync.WaitGroup
 	var half atomic.Bool // one side is done
-	for _, way := range [][2]net.Conn{{client, server}, {server, client}} {
+	var copied [2]int64
+	for i, way := range [][2]net.Conn{{client, server}, {server, client}} {
 		both.Go(func() {
-			_, _ = io.Copy(way[1], &patient{way[0], &half, wait})
+			copied[i], _ = io.Copy(way[1], &patient{way[0], &half, wait})
 			if side, ok := way[1].(interface{ CloseWrite() error }); ok {
 				_ = side.CloseWrite()
 			} else {
@@ -356,6 +360,7 @@ func pass(ctx context.Context, client, server net.Conn, wait time.Duration) {
 		})
 	}
 	both.Wait()
+	return copied[0], copied[1]
 }
 
 // serveInner takes the requests decrypted from a tunnel. Its host is settled: each request must name it.
@@ -419,10 +424,12 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host strin
 		refuse(answer, r, http.StatusForbidden, err)
 		return
 	}
-	line = append(line, "sent_bytes", max(r.ContentLength, 0), "held_ms", time.Since(start).Milliseconds())
+	line = append(line, "held_ms", time.Since(start).Milliseconds())
+	sent := &meter{ReadCloser: r.Body} // the length a client gives is not always there
+	r.Body = sent
 	// A stop, or a server that ends too soon, breaks the answer with a panic: it is the end of the request, logged too.
 	defer func() {
-		line = append(line, "status", answer.status, "received_bytes", answer.bytes)
+		line = append(line, "sent_bytes", sent.bytes.Load(), "status", answer.status, "received_bytes", answer.bytes)
 		if answer.cause != nil {
 			p.Log.Info("failed", append(line, "why", p.shown(answer.cause.Error()))...)
 			return

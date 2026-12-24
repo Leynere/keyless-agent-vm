@@ -979,6 +979,80 @@ func TestHalfDone(t *testing.T) {
 	}
 }
 
+// A client can repeat a header: what a rule judged is not all that the server would read.
+func TestRepeatedHeaders(t *testing.T) {
+	l := newLab(t, nil)
+	l.client = l.clientOf(password, false)
+	const git = "application/x-git-upload-pack-request"
+	for name, c := range map[string]struct {
+		method, to, body string
+		header           string
+		values           []string
+		status           int
+	}{
+		"one type":         {"POST", "https://write.example.com/a/git-upload-pack", "0032want", "Content-Type", []string{git}, 200},
+		"two types":        {"POST", "https://write.example.com/a/git-upload-pack", "{}", "Content-Type", []string{git, "application/json"}, 403},
+		"types in one":     {"POST", "https://write.example.com/a/git-upload-pack", "{}", "Content-Type", []string{git + ", application/json"}, 403},
+		"an empty Expect":  {"GET", "http://example.com/", "", "Expect", []string{"", "100-continue"}, 403},
+		"an empty Upgrade": {"GET", "http://example.com/", "", "Upgrade", []string{"", "websocket"}, 403},
+	} {
+		r, err := http.NewRequestWithContext(t.Context(), c.method, c.to, strings.NewReader(c.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header[c.header] = c.values
+		answer, err := l.client.Do(r)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		_ = answer.Body.Close()
+		if got := l.received(); answer.StatusCode != c.status || (len(got) == 1) != (c.status == 200) {
+			t.Errorf("%s: %d, %d received", name, answer.StatusCode, len(got))
+		}
+	}
+}
+
+// The log gives the size of what left, also when the client did not.
+func TestSizesInLog(t *testing.T) {
+	l := newLab(t, func(c *Config) { c.Open = true })
+	const size = 50_000
+	for _, to := range []string{"https://model.example.com/", "http://example.com/"} {
+		for _, http2 := range []bool{false, true} {
+			l.client = l.clientOf(password, http2)
+			r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, to, io.MultiReader(strings.NewReader(strings.Repeat("a", size)))) // of no known length
+			if err != nil {
+				t.Fatal(err)
+			}
+			answer, err := l.client.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.Copy(io.Discard, answer.Body)
+			_ = answer.Body.Close()
+			if answer.StatusCode != 200 {
+				t.Errorf("%s: %d", to, answer.StatusCode)
+			}
+		}
+	}
+	c, status := l.raw("CONNECT example.com:80 HTTP/1.1\r\nHost: example.com:80\r\nAUTH\r\n\r\n")
+	if status != 200 {
+		t.Fatalf("no tunnel: %d", status)
+	}
+	sent := "POST / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nContent-Length: 50000\r\n\r\n" + strings.Repeat("a", size)
+	if _, err := io.WriteString(c, sent); err != nil {
+		t.Fatal(err)
+	}
+	answer, _ := io.ReadAll(c)
+	shut(c)
+	want := fmt.Sprintf(`"method":"CONNECT","sent_bytes":%d,"received_bytes":%d,"open_ms":`, len(sent), len(answer))
+	for wait := time.Now().Add(5 * time.Second); (strings.Count(l.log.String(), `"sent_bytes":50000,`) < 4 || !strings.Contains(l.log.String(), want)) && time.Now().Before(wait); {
+		time.Sleep(10 * time.Millisecond) // a line is written after the answer
+	}
+	if out := l.log.String(); strings.Count(out, `"sent_bytes":50000,`) != 4 || !strings.Contains(out, want) || len(answer) == 0 {
+		t.Errorf("no %s in the log: %s", want, out)
+	}
+}
+
 // Once a stop has returned, everything that had begun is over: not a moment later.
 func TestStopIsImmediate(t *testing.T) {
 	l := newLab(t, func(c *Config) { c.OnStop = nil })
