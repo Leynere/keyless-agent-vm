@@ -1,0 +1,136 @@
+// Package transfer holds the checks of cp, the only way files move between my machine and a sandbox (docs/plan.md, "File
+// transfer"). What comes out was written by an agent with full control of its VM, so every byte read here is hostile.
+package transfer
+
+import (
+	"archive/tar"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Limits caps one copy, so a sandbox cannot fill my disk.
+type Limits struct {
+	Bytes   int64 // of all the files together, once unpacked
+	Entries int   // files and folders
+}
+
+// Out reads the tar archive that a sandbox sends and makes the folder to from it. It writes only regular files and
+// folders, into staging, a new folder on the same drive that nothing else reads; to appears once the whole archive has
+// passed. On any refusal the copy stops, staging is deleted and to does not exist.
+func Out(r io.Reader, staging, to string, limits Limits) (err error) {
+	if _, err := os.Lstat(to); !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s: it already exists, or cannot be looked at", to)
+	}
+	if err := os.Mkdir(staging, 0o750); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, os.RemoveAll(staging))
+		}
+	}()
+	if err := unpack(r, staging, limits); err != nil {
+		return err
+	}
+	return os.Rename(staging, to)
+}
+
+func unpack(r io.Reader, staging string, limits Limits) error {
+	// A Root refuses by itself a path that leaves it, links included: a second barrier after parts.
+	root, err := os.OpenRoot(staging)
+	if err != nil {
+		return err
+	}
+	defer root.Close() //nolint:errcheck // every file is closed on its own
+	u := unpacker{root: root, staging: staging, left: limits.Bytes, seen: map[string]string{}, folders: folders{}}
+	archive := tar.NewReader(r)
+	for entries := 0; ; entries++ {
+		h, err := archive.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("the sandbox's archive cannot be read: %w", err)
+		}
+		if entries == limits.Entries {
+			return fmt.Errorf("the copy holds more than %d files and folders", limits.Entries)
+		}
+		if err := u.entry(h, archive); err != nil {
+			return err
+		}
+	}
+}
+
+type unpacker struct {
+	root    *os.Root
+	staging string
+	left    int64             // bytes that can still be written
+	seen    map[string]string // the entries written, by folded path: "" for a file, the path as written for a folder
+	folders folders
+}
+
+func (u *unpacker) entry(h *tar.Header, content io.Reader) error {
+	refuse := func(err error) error { return &Refused{h.Name, err} }
+	if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeDir {
+		return refuse(errors.New("only regular files and folders are copied, no link and no device"))
+	}
+	names, err := parts(h.Name)
+	if err != nil {
+		return refuse(err)
+	}
+	if len(names) == 0 {
+		if h.Typeflag == tar.TypeDir {
+			return nil // the copied folder itself
+		}
+		return refuse(errors.New("it has no name"))
+	}
+	for i := range names {
+		last := i == len(names)-1
+		path, folder := strings.Join(names[:i+1], "/"), fold(strings.Join(names[:i], "/"))
+		before, seen := u.seen[fold(path)]
+		if isFolder := !last || h.Typeflag == tar.TypeDir; isFolder && seen && before == path {
+			continue // a folder named again, or by what it holds
+		}
+		if seen {
+			return refuse(errors.New("the archive holds it twice, or under two spellings that Windows takes for one"))
+		}
+		if err := u.folders.add(folder, fold(names[i])); err != nil {
+			return refuse(err)
+		}
+		if last && h.Typeflag == tar.TypeReg {
+			u.seen[fold(path)] = ""
+			return u.file(h, path, content)
+		}
+		u.seen[fold(path)] = path
+		if err := u.root.Mkdir(filepath.FromSlash(path), 0o750); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (u *unpacker) file(h *tar.Header, path string, content io.Reader) (err error) {
+	if h.Size > u.left {
+		return &Refused{h.Name, errors.New("the copy is over its size limit")}
+	}
+	f, err := u.root.OpenFile(filepath.FromSlash(path), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	if err := markDownloaded(filepath.Join(u.staging, filepath.FromSlash(path))); err != nil {
+		return fmt.Errorf("the file cannot be marked as downloaded from the internet: %w", err)
+	}
+	// The size of the header is what the reader gives at most, holes of a sparse file included.
+	n, err := io.Copy(f, content)
+	u.left -= n
+	if err != nil {
+		return fmt.Errorf("the sandbox's archive cannot be read: %w", err)
+	}
+	return nil
+}
