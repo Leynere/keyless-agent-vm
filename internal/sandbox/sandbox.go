@@ -129,7 +129,8 @@ func (m *Manager) start(ctx context.Context, f *manifest.Manifest) error {
 		return err
 	}
 	if err := m.Runtime.Start(ctx, f.VM()); err != nil {
-		return err
+		// It may run all the same, when the command was interrupted for instance, and nobody has checked it.
+		return errors.Join(fmt.Errorf("the VM did not start as it should, so it is stopped: %w", err), m.halt(context.WithoutCancel(ctx), f.VM()))
 	}
 	if err := m.audit(ctx, f.VM()); err != nil {
 		return err

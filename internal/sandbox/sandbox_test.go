@@ -37,6 +37,7 @@ type fake struct {
 	failed  error  // and how it ends
 	hangs   bool   // commands never end by themselves
 	hanging string // the call that never ends by itself
+	boots   bool   // a start that hangs has the VM run first
 	onRun   func(script string)
 }
 
@@ -68,6 +69,9 @@ func (f *fake) Create(_ context.Context, vm string, _ *config.Sandbox) error {
 }
 
 func (f *fake) Start(ctx context.Context, vm string) error {
+	if f.boots && f.hanging == "start" {
+		f.vms[vm] = runtime.Running
+	}
 	if err := f.hang(ctx, "start"); err != nil {
 		return err
 	}
@@ -563,6 +567,27 @@ func TestHangingRuntime(t *testing.T) {
 		}
 		if err := l.Destroy(ctx, "dev", true); err != nil || len(l.vms) != 0 {
 			t.Errorf("%s hangs, forced: %v", call, err)
+		}
+	}
+}
+
+// A start cut short once the VM runs does not leave it running: nobody has checked it.
+func TestStartCutShort(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := errors.Join(l.Manager.Create(ctx, "dev"), l.Manager.Stop(ctx, "dev")); err != nil {
+		t.Fatal(err)
+	}
+	l.hanging, l.boots = "start", true
+	l.Patience.Start = 20 * time.Millisecond
+	short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	for name, cut := range map[string]func() error{
+		"start":   func() error { return l.Manager.Start(short, "dev") },
+		"destroy": func() error { return l.Destroy(ctx, "dev", false) },
+	} {
+		l.calls = nil
+		if err := cut(); err == nil || !slices.Contains(l.calls, "stop") || l.vms[filepath.Base(l.home(t))] != runtime.Stopped {
+			t.Errorf("%s: %v, %v, %v", name, err, l.calls, l.vms)
 		}
 	}
 }
