@@ -95,18 +95,16 @@ func (a Access) Rules() (map[string]*proxy.Rule, error) {
 	}, nil
 }
 
-func (g *rules) listed(name string) bool { return contains(g.Repos, name) }
-
-func (g *rules) upstream(name string) bool {
-	return slices.ContainsFunc(g.Upstreams, func(r Repo) bool { return strings.EqualFold(r.Name, name) })
+func (g *rules) listed(name string) bool {
+	return slices.ContainsFunc(g.Repos, func(one string) bool { return strings.EqualFold(one, name) })
 }
 
-func (g *rules) fork(name string) bool {
-	return slices.ContainsFunc(g.Forks, func(r Repo) bool { return strings.EqualFold(r.Name, name) })
-}
+func (g *rules) upstream(name string) bool { return named(g.Upstreams, name) }
 
-func contains(names []string, name string) bool {
-	return slices.ContainsFunc(names, func(one string) bool { return strings.EqualFold(one, name) })
+func (g *rules) fork(name string) bool { return named(g.Forks, name) }
+
+func named(repos []Repo, name string) bool {
+	return slices.ContainsFunc(repos, func(r Repo) bool { return strings.EqualFold(r.Name, name) })
 }
 
 // ownBranch says whether a branch, without refs/heads/, is one that this sandbox may change.

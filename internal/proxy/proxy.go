@@ -708,13 +708,11 @@ func (p *Proxy) holdBody(w http.ResponseWriter, r *http.Request, rule *Rule, enc
 	if err != nil || rule.Body == nil {
 		return give, "", err
 	}
-	if unpack != nil {
-		asks, err = rule.Body(r, body)
-		return give, asks, err
-	}
-	plain, err := values.Decompress(encoding, body, limit)
-	if err != nil {
-		return give, "", err
+	plain := body
+	if unpack == nil {
+		if plain, err = values.Decompress(encoding, body, limit); err != nil {
+			return give, "", err
+		}
 	}
 	asks, err = rule.Body(r, plain)
 	return give, asks, err

@@ -71,7 +71,7 @@ func (p *Push) Objects(limit int64, each func(what string, content []byte) error
 	at, starts := header, make(map[int]int, min(count, 1024)) // where each object starts, for the changes against it
 	for i := range int(count) {
 		start := at
-		o, base, err := r.head(&at, start)
+		o, base, err := r.head(&at)
 		if err != nil {
 			return err
 		}
@@ -95,11 +95,11 @@ func (p *Push) Objects(limit int64, each func(what string, content []byte) error
 	if at != len(r.pack) {
 		return errBroken
 	}
-	for i, o := range r.objects {
+	for _, o := range r.objects {
 		if o.kind == ofsDelta || len(o.based) == 0 {
 			continue
 		}
-		content, _, err := r.inflate(r.objects[i])
+		content, _, err := r.inflate(o)
 		if err != nil {
 			return err
 		}
@@ -141,7 +141,8 @@ func (r *reader) follow(based []int, kind int, base []byte, depth int, held int6
 }
 
 // head reads what comes before an object's compressed bytes: its type, its size, and where the object it is based on starts.
-func (r *reader) head(at *int, start int) (o object, base int, err error) {
+func (r *reader) head(at *int) (o object, base int, err error) {
+	start := *at
 	next := func() (byte, error) {
 		if *at >= len(r.pack) {
 			return 0, errBroken
