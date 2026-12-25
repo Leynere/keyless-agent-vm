@@ -655,6 +655,40 @@ func TestWorkAfterDestroyBegan(t *testing.T) {
 	}
 }
 
+// A forced destroy that could not collect, then could not delete the VM, leaves it stopped, shown and unused.
+func TestForcedHalfWay(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	l.token(t)
+	vm := filepath.Base(l.home(t))
+	l.archive, l.fail = pack(t, "a", tar.TypeSymlink), "delete"
+	l.onRun = func(string) { l.calls = nil }
+	if err := l.Destroy(ctx, "dev", true); err == nil || len(l.tokens) != 0 {
+		t.Fatalf("%v, %v", err, l.tokens)
+	}
+	if stop, revoke := slices.Index(l.calls, "stop"), slices.Index(l.calls, "revoke"); stop < 0 || stop > revoke || l.vms[vm] != runtime.Stopped {
+		t.Errorf("its token is revoked while it runs: %v, %v", l.calls, l.vms)
+	}
+	l.fail = ""
+	for _, state := range []runtime.State{runtime.Stopped, runtime.Running} { // started again outside the CLI
+		l.vms[vm] = state
+		if got, err := l.List(ctx); err != nil || len(got) != 1 || len(got[0].Left) != 1 {
+			t.Errorf("%s: list does not show what is left: %+v, %v", state, got, err)
+		}
+		if err := l.Manager.Terminal(ctx, "dev"); err == nil || !strings.Contains(err.Error(), "destroy") {
+			t.Errorf("%s: a terminal opens in a sandbox half destroyed: %v", state, err)
+		}
+	}
+	if err := errors.Join(l.Manager.Start(ctx, "dev"), l.Manager.Terminal(ctx, "dev")); err != nil {
+		t.Errorf("start does not take it back: %v", err)
+	}
+	if got, err := l.List(ctx); err != nil || len(got) != 1 || got[0].Left != nil {
+		t.Errorf("%+v, %v", got, err)
+	}
+}
+
 // A start that was killed leaves a VM that nobody has checked.
 func TestUnchecked(t *testing.T) {
 	l, ctx := newLab(t), t.Context()

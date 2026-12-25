@@ -38,6 +38,8 @@ type Manifest struct {
 	Ready bool `json:"ready"`
 	// Checked says that the VM passed the self-test since the CLI last started it.
 	Checked bool `json:"checked"`
+	// Destroying says that destroy has begun to delete, whether it could collect or was forced to go on without.
+	Destroying bool `json:"destroying"`
 	// Collected says that destroy has taken what it keeps of the sandbox, and only has to delete.
 	Collected bool       `json:"collected"`
 	Resources []Resource `json:"resources"`

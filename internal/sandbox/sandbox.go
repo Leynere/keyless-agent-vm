@@ -109,7 +109,8 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 		return err
 	}
 	defer f.Close()
-	if err := clearMark(f, &f.Collected); err != nil { // it will hold new work: a destroy that was interrupted begins again
+	// It will hold new work: a destroy that was interrupted begins again.
+	if err := errors.Join(clearMark(f, &f.Collected), clearMark(f, &f.Destroying)); err != nil {
 		return err
 	}
 	return m.start(ctx, f)
@@ -174,7 +175,7 @@ func (m *Manager) usable(ctx context.Context, name string) (*manifest.Manifest, 
 		return nil, err
 	}
 	switch {
-	case f.Collected:
+	case f.Destroying:
 		err = fmt.Errorf("the destroy of %s has begun, and would not see new work: run it again, or start the sandbox to keep it", name)
 	case !f.Checked:
 		err = fmt.Errorf("the sandbox %s has not passed its self-test: start it", name)
@@ -232,12 +233,17 @@ func (m *Manager) destroy(ctx context.Context, f *manifest.Manifest, force bool)
 			if !force || ctx.Err() != nil { // ctx is the one of whoever runs the command, not of our own patience
 				return fmt.Errorf("%w\nThe VM is kept. destroy --force goes on without", err)
 			}
-			m.Warn(err.Error()) // not collected: if this destroy does not end, the next one looks at the VM
-		} else if !f.Collected {
-			f.Collected = true
-			if err := f.Save(); err != nil {
+			// It may still run, and must not while its resources are deleted, nor after if its own deletion fails.
+			m.Warn(errors.Join(err, m.halt(ctx, f.VM())).Error())
+			if err := ctx.Err(); err != nil {
 				return err
 			}
+		} else {
+			f.Collected = true // otherwise, if this destroy does not end, the next one looks at the VM
+		}
+		f.Destroying = true
+		if err := f.Save(); err != nil {
+			return err
 		}
 		if err := m.sweep(f); err != nil {
 			m.Warn(err.Error())
@@ -376,7 +382,7 @@ func (m *Manager) List(ctx context.Context) ([]Status, error) {
 		case s.State == "":
 			s.State = "no VM"
 		}
-		if !f.Ready || f.Collected || s.State == "no VM" {
+		if !f.Ready || f.Destroying || s.State == "no VM" {
 			s.Left = f.Resources
 		}
 		delete(states, f.VM())
