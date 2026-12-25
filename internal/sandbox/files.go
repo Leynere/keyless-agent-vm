@@ -55,6 +55,8 @@ tar -cf - --null --no-recursion -T "$list"
 	// git status hides the changes of a file flagged skip-worktree or assume-unchanged. Such files are compared through an
 	// index of their own, without the flags. One that is not there is no work: a sparse checkout leaves most of them out.
 	//
+	// The locale is C, where any byte is text: in another, grep drops the names and messages that are not valid there.
+	//
 	// It needs the network: without it, a commit that only the remote can answer for counts. So does a commit fetched by its
 	// number, and a branch pushed from a shallow clone that somebody continued.
 	//
@@ -62,7 +64,8 @@ tar -cf - --null --no-recursion -T "$list"
 	// remote since the last fetch, a folder reached by a link, the commits of a submodule or of a worktree whose folder was
 	// deleted, that a remote is itself a folder of the VM, and new files where core.bare was set by hand in a clone whose .git
 	// is elsewhere and that never held anything.
-	unpushed = `[ -d "$HOME/work" ] || exit 0
+	unpushed = `export LC_ALL=C
+[ -d "$HOME/work" ] || exit 0
 cd "$HOME/work" || exit 2
 find . \( -type d \( ! -readable -o ! -executable \) -prune -o -name .git -prune -o -type f -name HEAD \) -exec sh -c '
 if [ -d "$1" ] && ! { [ -r "$1" ] && [ -x "$1" ]; }; then

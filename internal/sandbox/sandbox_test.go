@@ -842,6 +842,7 @@ func TestScripts(t *testing.T) {
 	if goruntime.GOOS != "linux" {
 		t.Skip("the scripts run in a Linux VM, with its GNU tools")
 	}
+	t.Setenv("LC_ALL", "C.UTF-8") // as in a VM: names and messages in Latin-1 are not valid there
 	l, ctx := newLab(t), t.Context()
 	if err := l.Manager.Create(ctx, "dev"); err != nil {
 		t.Fatal(err)
@@ -934,6 +935,10 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 	}
 	in(`cd "$HOME/work/again"; git update-index --no-assume-unchanged "in/it's f" out/f; git checkout -q .; git sparse-checkout set in 2>/dev/null; [ ! -e out ]; git ls-files -v | grep -q "^S "`)
 	check("")
+	in(`cd "$HOME/work/again"; n=$(printf "caf\351"); echo a > "$n"; git add "$n"; git commit -q -m latin; git push -q -f origin HEAD:refs/heads/files 2>/dev/null; git fetch -q; git update-index --assume-unchanged "$n"`)
+	check("")
+	in(`cd "$HOME/work/again"; echo b > "$(printf "caf\351")"`)
+	check("./again: changes not committed that git status hides")
 	// Work that the journal does not show, or no more. The other clones were made by somebody else.
 	const by = `cd "$HOME/work"; rm -rf again; git clone -q "$HOME/remote" again 2>/dev/null; cd again; export GIT_COMMITTER_EMAIL=me@example.com; git config user.name me; git config user.email me@example.com; `
 	for _, work := range []string{
@@ -977,6 +982,7 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 	const second = `; git commit -q --amend --allow-empty -m second; git push -q -f "$HOME/remote" HEAD:refs/heads/topic3 2>/dev/null; git fetch -q`
 	for _, work := range []string{
 		by + first + `git push -q -f "$HOME/remote" topic3 2>/dev/null; git fetch -q` + second,
+		by + `git checkout -q -b topic3; git commit -q --allow-empty -m "$(printf "caf\351")"; git branch backup; git push -q -f "$HOME/remote" topic3 2>/dev/null; git fetch -q` + second,
 		by + first + `git push -q -f origin topic3 2>/dev/null` + second + `; rm -rf .git/logs/HEAD .git/logs/refs/heads`,
 		by + first + `git push -q -f origin topic3 2>/dev/null; git remote rename origin up 2>/dev/null` + second,
 		by + `cd ..; rm -rf again; git clone -q --depth 1 "file://$HOME/remote" again 2>/dev/null; cd again; ` + first + `git push -q -f origin topic3 2>/dev/null; git remote set-branches --add origin topic3; git fetch -q` + second,
