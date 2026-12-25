@@ -923,6 +923,17 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 	}
 	in(`rm -rf "$HOME/work/again/.git/logs"`)
 	check("./again: commits not pushed")
+	// Changes that git status is told to hide, then a flag with no change, and a file that is not there.
+	for _, flag := range []string{"skip-worktree", "assume-unchanged"} {
+		in(`cd "$HOME/work"; rm -rf again; git clone -q "$HOME/remote" again 2>/dev/null; cd again; mkdir -p in out; echo a > "in/it's f"; echo a > out/f; git add .; git commit -q -m files; git push -q -f origin HEAD:refs/heads/files 2>/dev/null; git fetch -q; git update-index --` + flag + ` "in/it's f" out/f`)
+		check("")
+		in(`cd "$HOME/work/again"; echo b > "in/it's f"`)
+		check("./again: changes not committed that git status hides")
+		in(`cd "$HOME/work/again"; echo a > "in/it's f"; touch -d 2001-01-01 "in/it's f"; rm out/f`)
+		check("")
+	}
+	in(`cd "$HOME/work/again"; git update-index --no-assume-unchanged "in/it's f" out/f; git checkout -q .; git sparse-checkout set in 2>/dev/null; [ ! -e out ]; git ls-files -v | grep -q "^S "`)
+	check("")
 	// Work that the journal does not show, or no more. The other clones were made by somebody else.
 	const by = `cd "$HOME/work"; rm -rf again; git clone -q "$HOME/remote" again 2>/dev/null; cd again; export GIT_COMMITTER_EMAIL=me@example.com; git config user.name me; git config user.email me@example.com; `
 	for _, work := range []string{

@@ -51,6 +51,9 @@ tar -cf - --null --no-recursion -T "$list"
 	// the agent's user, such as the data of a database in a container, is searched for clones with sudo, and named if it holds
 	// one or if sudo cannot tell.
 	//
+	// git status hides the changes of a file flagged skip-worktree or assume-unchanged. Such files are compared through an
+	// index of their own, without the flags. One that is not there is no work: a sparse checkout leaves most of them out.
+	//
 	// It needs the network: without it, a commit that only the remote can answer for counts. So does a commit fetched by its
 	// number, and a branch pushed from a shallow clone that somebody continued.
 	//
@@ -80,6 +83,13 @@ case $1 in
   if [ -d "$d/.git" ] || [ "$(g rev-parse --is-bare-repository)" != true ] || [ -e "$(g rev-parse --absolute-git-dir)/index" ]; then
     s=$(g status --porcelain --untracked-files=normal --ignore-submodules=none) || w=$bad
     [ -z "$s" ] || w="$w, changes not committed"
+    if g ls-files -v | grep -q "^[a-zS] "; then
+      t=$(mktemp -d) || { printf "%s: cannot be checked, no temporary folder\n" "$d"; exit; }
+      s=$(g ls-files -z -v -s | grep -z "^[a-zS] " | cut -z -b 3- | GIT_INDEX_FILE=$t/index git -C "$d" update-index -z --index-info 2>/dev/null &&
+        GIT_INDEX_FILE=$t/index git -C "$d" diff --name-only --diff-filter=d --ignore-submodules=none 2>/dev/null) || w=$bad
+      rm -rf "$t"
+      [ -z "$s" ] || w="$w, changes not committed that git status hides (see git ls-files -v)"
+    fi
   fi ;;
 esac
 s=$(g for-each-ref refs/stash) || w=$bad
