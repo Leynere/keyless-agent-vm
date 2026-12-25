@@ -14,7 +14,9 @@ var credentials = []struct {
 	what string
 	form *regexp.Regexp
 }{
-	{"a GitHub token", regexp.MustCompile(`gh[opsur]_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}`)},
+	// The long form is the one of the tokens that hold a JWT, with dots, hyphens and underscores:
+	// https://github.blog/changelog/2026-05-15-github-app-installation-tokens-per-request-override-header
+	{"a GitHub token", regexp.MustCompile(`gh[opsur]_([A-Za-z0-9]{20}|[A-Za-z0-9._-]{36})|github_pat_[A-Za-z0-9_]{20}`)},
 	// https://developers.cloudflare.com/fundamentals/api/get-started/token-formats/ ; the older ones have no form.
 	{"a Cloudflare token", regexp.MustCompile(`cf(k|ut|at|ast)_[A-Za-z0-9]{40}`)},
 	{"an Anthropic key or token", regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]{20}`)},

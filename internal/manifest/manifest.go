@@ -36,7 +36,7 @@ type Manifest struct {
 	Created time.Time `json:"created"`
 	// Ready says that create went to its end. Before that, nobody worked in the sandbox.
 	Ready bool `json:"ready"`
-	// Checked says that the VM passed the self-test since it was last started.
+	// Checked says that the VM passed the self-test since the CLI last started it.
 	Checked bool `json:"checked"`
 	// Collected says that destroy has taken what it keeps of the sandbox, and only has to delete.
 	Collected bool       `json:"collected"`

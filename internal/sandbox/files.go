@@ -116,15 +116,17 @@ func (m *Manager) unpushed(ctx context.Context, vm string) error {
 	return nil
 }
 
-// capped keeps the start of what a VM says.
-type capped struct{ bytes.Buffer }
+// capped keeps the start of what a VM says. Its buffer is not embedded: io.Copy would fill it through its ReadFrom.
+type capped struct{ kept bytes.Buffer }
 
 func (c *capped) Write(b []byte) (int, error) {
-	if room := 16<<10 - c.Len(); room > 0 {
-		c.Buffer.Write(b[:min(room, len(b))])
+	if room := 16<<10 - c.kept.Len(); room > 0 {
+		c.kept.Write(b[:min(room, len(b))])
 	}
 	return len(b), nil
 }
+
+func (c *capped) String() string { return c.kept.String() }
 
 // plain replaces what could drive the terminal that shows a text, or make it look like another.
 func plain(s string) string {
@@ -138,7 +140,7 @@ func plain(s string) string {
 
 // CopyIn copies a file of the inbox into ~/inbox of a sandbox, then deletes it from the inbox.
 func (m *Manager) CopyIn(ctx context.Context, name, file string) error {
-	f, err := m.work(name)
+	f, err := m.work(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -178,7 +180,7 @@ func (m *Manager) CopyIn(ctx context.Context, name, file string) error {
 // CopyOut copies a file or a folder of a sandbox into a new folder of the quarantine, and gives it. The path starts from
 // the home folder of the VM's user.
 func (m *Manager) CopyOut(ctx context.Context, name, path string) (string, error) {
-	f, err := m.work(name)
+	f, err := m.work(ctx, name)
 	if err != nil {
 		return "", err
 	}
@@ -190,11 +192,11 @@ func (m *Manager) CopyOut(ctx context.Context, name, path string) (string, error
 }
 
 // work opens a sandbox to copy files, once the folders are known to be apart.
-func (m *Manager) work(name string) (*manifest.Manifest, error) {
+func (m *Manager) work(ctx context.Context, name string) (*manifest.Manifest, error) {
 	if err := m.Settings.OnDisk(); err != nil {
 		return nil, err
 	}
-	return m.usable(name)
+	return m.usable(ctx, name)
 }
 
 // pull runs a command that writes a tar archive, and unpacks it into a new folder of the quarantine.

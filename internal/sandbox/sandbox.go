@@ -167,7 +167,7 @@ func (m *Manager) open(name string) (*manifest.Manifest, error) {
 }
 
 // usable gives a sandbox to work in.
-func (m *Manager) usable(name string) (*manifest.Manifest, error) {
+func (m *Manager) usable(ctx context.Context, name string) (*manifest.Manifest, error) {
 	f, err := m.open(name)
 	if err != nil {
 		return nil, err
@@ -177,6 +177,8 @@ func (m *Manager) usable(name string) (*manifest.Manifest, error) {
 		err = fmt.Errorf("the destroy of %s has begun, and would not see new work: run it again, or start the sandbox to keep it", name)
 	case !f.Checked:
 		err = fmt.Errorf("the sandbox %s has not passed its self-test: start it", name)
+	default:
+		err = m.recheck(ctx, f)
 	}
 	if err != nil {
 		f.Close()
@@ -185,9 +187,26 @@ func (m *Manager) usable(name string) (*manifest.Manifest, error) {
 	return f, nil
 }
 
+// recheck looks at the VM before each use: it may have been restarted without the CLI since its self-test.
+func (m *Manager) recheck(ctx context.Context, f *manifest.Manifest) error {
+	states, err := m.Runtime.States(ctx)
+	if err != nil {
+		return err
+	}
+	if states[f.VM()] != runtime.Running {
+		return fmt.Errorf("the sandbox %s is not running: start it", f.Name)
+	}
+	err = m.Runtime.Audit(ctx, f.VM())
+	if err == nil || ctx.Err() != nil { // interrupted: the VM is not used, and the agents at work in it go on
+		return err
+	}
+	return errors.Join(fmt.Errorf("the self-test failed, so the VM is stopped: %w", err),
+		clearMark(f, &f.Checked), m.halt(context.WithoutCancel(ctx), f.VM()))
+}
+
 // Terminal opens a terminal in a sandbox, on a command or on its shell. It holds no lock: cp works meanwhile.
 func (m *Manager) Terminal(ctx context.Context, name string, command ...string) error {
-	f, err := m.usable(name)
+	f, err := m.usable(ctx, name)
 	if err != nil {
 		return err
 	}

@@ -659,6 +659,71 @@ func TestUnchecked(t *testing.T) {
 	}
 }
 
+// One that was restarted outside the CLI is looked at again before it is used.
+func TestRestarted(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	vm := filepath.Base(l.home(t))
+	write(t, filepath.Join(l.Settings.Folders.Inbox, "a"), "x")
+	uses := map[string]func(context.Context) error{
+		"terminal": func(ctx context.Context) error { return l.Manager.Terminal(ctx, "dev") },
+		"copy in":  func(ctx context.Context) error { return l.CopyIn(ctx, "dev", "a") },
+		"copy out": func(ctx context.Context) error { _, err := l.CopyOut(ctx, "dev", "x"); return err },
+	}
+	for name, use := range uses {
+		refused := func(why string, ctx context.Context) {
+			t.Helper()
+			l.calls = nil
+			if err := use(ctx); err == nil || slices.Contains(l.calls, "terminal") || slices.Contains(l.calls, "run") {
+				t.Errorf("%s, %s: %v, %v", name, why, err, l.calls)
+			}
+		}
+		l.vms[vm] = runtime.Stopped
+		refused("stopped by the runtime", ctx)
+		l.vms[vm], l.fail = runtime.Running, "states"
+		refused("a state that is not known", ctx)
+		l.fail, l.hanging = "", "audit"
+		short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		refused("interrupted", short)
+		cancel()
+		if l.vms[vm] != runtime.Running {
+			t.Errorf("%s: an interrupted command stops the agents at work", name)
+		}
+		l.fail, l.hanging = "audit", ""
+		refused("no more as it was made", ctx)
+		if l.vms[vm] != runtime.Stopped {
+			t.Errorf("%s: a VM that failed its self-test runs", name)
+		}
+		l.vms[vm], l.fail = runtime.Running, ""
+		refused("started again outside the CLI after it failed", ctx)
+		if err := l.Manager.Start(ctx, "dev"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := l.Manager.Terminal(ctx, "dev"); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestCapped(t *testing.T) {
+	var c capped
+	n, err := io.Copy(&c, io.LimitReader(endless{}, 1<<20))
+	if err != nil || n != 1<<20 || c.String() != strings.Repeat("a", 16<<10) {
+		t.Errorf("%d bytes read, %d kept: %v", n, len(c.String()), err)
+	}
+}
+
+type endless struct{}
+
+func (endless) Read(b []byte) (int, error) {
+	for i := range b {
+		b[i] = 'a'
+	}
+	return len(b), nil
+}
+
 func TestSweep(t *testing.T) {
 	l, ctx := newLab(t), t.Context()
 	if err := l.Manager.Create(ctx, "dev"); err != nil {
