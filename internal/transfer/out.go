@@ -21,6 +21,8 @@ type Limits struct {
 	Entries int   // files and folders, those that only a path names included
 }
 
+const sealed = ".age" // added to the name of a file that is encrypted
+
 // Seal encrypts what is written to it, until it is closed.
 type Seal func(io.Writer) (io.WriteCloser, error)
 
@@ -140,7 +142,10 @@ func (u *unpacker) file(h *tar.Header, path string, content io.Reader) (err erro
 		return &Refused{h.Name, errors.New("the copy is over its size limit")}
 	}
 	if u.seal != nil {
-		path += ".age"
+		path += sealed
+		if name := path[strings.LastIndex(path, "/")+1:]; len(name) > maxName {
+			return &Refused{h.Name, fmt.Errorf("its name is too long once encrypted (%s is added to it): shorten it to %d bytes in the sandbox", sealed, maxName-len(sealed))}
+		}
 	}
 	f, err := u.root.OpenFile(filepath.FromSlash(path), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {

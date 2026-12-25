@@ -142,6 +142,23 @@ func TestOutRefused(t *testing.T) {
 	}
 }
 
+// The name of an encrypted file is longer than the one the sandbox gave.
+func TestOutSealedName(t *testing.T) {
+	seal := func(w io.Writer) (io.WriteCloser, error) { return nopCloser{w}, nil }
+	for size, fits := range map[int]bool{251: true, 252: false, 255: false} {
+		dir, name := t.TempDir(), strings.Repeat("a", size)
+		to := filepath.Join(dir, "to")
+		err := Out(bytes.NewReader(archive(t, entry{"p/" + name, "x", 0})), filepath.Join(dir, "staging"), to, limits, seal)
+		var r *Refused
+		if fits && err != nil || !fits && !errors.As(err, &r) {
+			t.Errorf("a name of %d bytes: %v", size, err)
+		}
+		if _, err := os.Stat(filepath.Join(to, "p", name+".age")); fits != (err == nil) {
+			t.Errorf("a name of %d bytes, once copied: %v", size, err)
+		}
+	}
+}
+
 func TestOutExisting(t *testing.T) {
 	b := archive(t, entry{"a", "new", 0})
 	for _, there := range []string{"staging", "to"} {
