@@ -48,7 +48,7 @@
       "properties": {
         "mode": { "enum": ["restricted", "open"], "default": "restricted" },
         "unreadable": {
-          "description": "allow lets through uploads that the forbidden-values check cannot read.",
+          "description": "allow lets through uploads that the forbidden-values check cannot read: binary files and archives, also when sent in base64.",
           "enum": ["refuse", "allow"],
           "default": "refuse"
         },
