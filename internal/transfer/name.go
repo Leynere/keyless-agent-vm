@@ -24,7 +24,12 @@ var (
 	// x.{CLSID}: Windows shows the folder or file as the object that the identifier names.
 	object = regexp.MustCompile(`\.\{[^}]*\}$`)
 	// Files that Windows acts on as soon as their folder is opened: they can send my login's hash to a server.
-	opened = []string{".LNK", ".URL", ".WEBSITE", ".LIBRARY-MS", ".SEARCHCONNECTOR-MS", ".SEARCH-MS", ".SCF", ".THEME"}
+	// It holds every extension that has an icon handler in the registry of Windows 11 (shellex\IconHandler): a program that
+	// reads the file to find its icon.
+	opened = []string{
+		".LNK", ".PIF", ".SYMLINK", ".URL", ".WEBSITE", ".APPREF-MS", ".MSC", ".LIBRARY-MS", ".SEARCHCONNECTOR-MS", ".SEARCH-MS",
+		".SCF", ".THEME",
+	}
 )
 
 // fold gives the spelling under which a file system that ignores case, Windows' or macOS's, knows a name.
