@@ -316,9 +316,16 @@ func TestHostilePacks(t *testing.T) {
 	}
 	// A submodule's commit is a text that its sender chose.
 	id := "\xde\xad\xbe\xef0123456789abcdef"
-	folder := "160000 other\x00" + id + "0160000 more\x00" + id + "100644 file\x00" + id
-	var names string
-	if err := (&Push{pack: write(1, packed{tree, len(folder), nil, folder})}).Objects(1<<20, func(_ string, content []byte) error { names = string(content); return nil }); err != nil || names != "other\ndeadbeef30313233343536373839616263646566\nmore\ndeadbeef30313233343536373839616263646566\nfile\n" {
+	var folder, want, names string
+	for _, mode := range []string{"160000", "0160000", "160001", "1", "0", "", "777", "50000", "100600", "4160000", "100644x"} { // git takes any it does not know for one
+		folder += mode + " other\x00" + id
+		want += "other\ndeadbeef30313233343536373839616263646566\n"
+	}
+	for _, mode := range []string{"100644", "100755", "100664", "120000", "40000", "040000"} {
+		folder += mode + " file\x00" + id
+		want += "file\n"
+	}
+	if err := (&Push{pack: write(1, packed{tree, len(folder), nil, folder})}).Objects(1<<20, func(_ string, content []byte) error { names = string(content); return nil }); err != nil || names != want {
 		t.Errorf("a folder: %q %v", names, err)
 	}
 }

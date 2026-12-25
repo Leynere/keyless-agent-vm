@@ -76,7 +76,7 @@ type Proxy struct {
 	queue   chan struct{} // those that wait for a place there
 	out     chan struct{} // the connections to servers, from the first try to their end
 	unpacks chan struct{} // the pushes unpacked at one time: one, since it takes a few hundred megabytes
-	checks  chan struct{} // the heads and bodies checked at one time: a crafted one takes a processor for a while
+	checks  chan struct{} // the heads and bodies checked at one time, one of which can be a push: each can take a processor for a while
 	wait    time.Duration // halfTime, but in the tests
 
 	mu      sync.Mutex
@@ -97,7 +97,7 @@ func New(c Config) (*Proxy, error) {
 		Config: c, stopped: c.Stopped,
 		tunnels: &tunnels{ready: make(chan net.Conn), closed: make(chan struct{})},
 		held:    &budget{left: 4 * c.MaxBody, freed: make(chan struct{})},
-		flying:  make(chan struct{}, maxFlying), queue: make(chan struct{}, maxQueue), out: make(chan struct{}, maxOut), checks: make(chan struct{}, max(1, runtime.NumCPU()/4)), unpacks: make(chan struct{}, 1), wait: halfTime,
+		flying:  make(chan struct{}, maxFlying), queue: make(chan struct{}, maxQueue), out: make(chan struct{}, maxOut), checks: make(chan struct{}, max(2, runtime.NumCPU()/4)), unpacks: make(chan struct{}, 1), wait: halfTime,
 	}
 	p.running, p.cut = context.WithCancel(context.Background())
 	dialer := &net.Dialer{Timeout: 15 * time.Second}
@@ -499,7 +499,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host strin
 			line = append(line, "list_line", found.Line, "where", found.Where)
 			err = errStopped
 		}
-		p.Log.Info("refused", append(line, "why", err.Error())...)
+		p.Log.Info("refused", append(line, "why", p.shown(err.Error()))...)
 		refuseBy(rule, answer, r, http.StatusForbidden, err)
 		return
 	}

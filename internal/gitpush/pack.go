@@ -300,7 +300,9 @@ func inFolder(b []byte) ([]byte, error) {
 			return nil, errBroken
 		}
 		all = append(append(all, name...), '\n')
-		if string(bytes.TrimLeft(mode, "0")) == "160000" { // another repo's commit, which its sender chooses and GitHub shows
+		switch string(bytes.TrimLeft(mode, "0")) {
+		case "100644", "100755", "100664", "120000", "40000": // the id of a file, a link or a folder, which git computes
+		default: // another repo's commit, which its sender chooses and GitHub shows: git takes any mode it does not know for one
 			all = append(hex.AppendEncode(all, rest[:20]), '\n')
 		}
 		b = rest[20:]

@@ -268,6 +268,21 @@ func TestPushedValue(t *testing.T) {
 	}
 }
 
+// A push that is refused before it is checked: nothing of it is in the log.
+func TestPushNotRead(t *testing.T) {
+	w := newWork(t, nil)
+	for _, asked := range []string{"push-options", "push-options=", "push-cert=", "object-format="} {
+		text := strings.Repeat("1", 40) + " " + strings.Repeat("2", 40) + " refs/heads/bot/dev-a1/x\x00report-status " + asked + proxy.Value
+		status, _ := w.Send("POST", fork+"/git-receive-pack", fmt.Sprintf("%04x%s0000PACK", len(text)+4, text), "Content-Type", "application/x-git-receive-pack-request")
+		if status != http.StatusForbidden {
+			t.Errorf("%s: %d", asked, status)
+		}
+	}
+	if out := w.Log(); strings.Contains(out, proxy.Value) || strings.Count(out, "not supported here: ") != 4 {
+		t.Errorf("the log: %s", out)
+	}
+}
+
 func TestPushedBinary(t *testing.T) {
 	for _, allowed := range []bool{false, true} {
 		w := newWork(t, func(c *proxy.Config) { c.Unreadable = allowed })

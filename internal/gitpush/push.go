@@ -61,8 +61,10 @@ func Read(body []byte) (*Push, error) {
 			return nil, errors.New("this push says what its git can do elsewhere than on its first branch")
 		}
 		for one := range strings.FieldsSeq(capabilities) {
-			if strings.HasPrefix(one, "push-options") || strings.HasPrefix(one, "push-cert") || strings.HasPrefix(one, "object-format=") && one != "object-format=sha1" {
-				return nil, errors.New("this push asks for what is not supported here: " + strconv.Quote(one[:min(len(one), 40)]))
+			for _, not := range []string{"push-options", "push-cert", "object-format="} {
+				if strings.HasPrefix(one, not) && one != "object-format=sha1" { // its value is not quoted: it was not checked, and this is logged
+					return nil, errors.New("this push asks for what is not supported here: " + strings.TrimSuffix(not, "="))
+				}
 			}
 		}
 		p.Commands = append(p.Commands, Command{c[1], c[2], c[3]})

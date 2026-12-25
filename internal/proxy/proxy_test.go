@@ -1381,6 +1381,8 @@ func TestUnpacking(t *testing.T) {
 			switch r.URL.Path {
 			case "/slow":
 				return func([]byte, int64, func(string, []byte) error) error { busy <- true; <-free; return nil }
+			case "/value":
+				return func([]byte, int64, func(string, []byte) error) error { return errors.New("this holds " + value) }
 			case "/stop":
 				return func(_ []byte, _ int64, each func(string, []byte) error) error {
 					l.stop(&values.Found{})
@@ -1391,7 +1393,6 @@ func TestUnpacking(t *testing.T) {
 			return nil
 		}}
 	})
-	l.checks = make(chan struct{}, 2)
 	ended := make(chan int)
 	go func() { status, _ := l.send("POST", "https://api.example.com/slow", "a"); ended <- status }()
 	<-busy
@@ -1401,6 +1402,9 @@ func TestUnpacking(t *testing.T) {
 	free <- true
 	if status := <-ended; status != 200 {
 		t.Errorf("a body that is unpacked: %d", status)
+	}
+	if status, _ := l.send("POST", "https://api.example.com/value", "a"); status != 403 || strings.Contains(l.log.String(), value) || !strings.Contains(l.log.String(), hidden) {
+		t.Errorf("a refusal that quotes a value: %d %s", status, l.log.String())
 	}
 	if status, _ := l.send("POST", "https://api.example.com/stop", "a"); status == 200 || !errors.Is(got, errStopped) {
 		t.Errorf("the check goes on after a stop: %d %v", status, got)
