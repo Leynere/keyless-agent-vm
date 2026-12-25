@@ -14,7 +14,7 @@ func ip(a, b, c, d int) string { return fmt.Sprintf("%d.%d.%d.%d", a, b, c, d) }
 
 func TestRefused(t *testing.T) {
 	allowed := readAllowed(allowedList)
-	private, public, v6 := ip(192, 168, 7, 9), ip(9, 9, 9, 9), addr("2a01", ":e0a", ":1::", 5)
+	private, public, v6 := ip(192, 168, 7, 9), ip(9, 9, 9, 9), addr("2d00", ":1", ":1::", 5)
 	for _, line := range []string{
 		private, public, v6,
 		"host: " + private + ".", "http://" + private + ":8080/x", "[" + v6 + "]:443", private + "/24",

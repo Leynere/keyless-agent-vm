@@ -7,10 +7,10 @@
   "properties": {
     "version": { "const": 1 },
     "ageRecipient": {
-      "description": "The age public key that encrypts the transcripts. Never the private one.",
+      "description": "The age public key that encrypts the transcripts, made by age-keygen (1.4 or later: a post-quantum key, about 2000 characters). Never the private one.",
       "type": "string",
       "maxLength": 4096,
-      "pattern": "^age1[0-9a-z]{58,}$"
+      "pattern": "^age1pq1[0-9a-z]+$"
     },
     "valuesList": {
       "description": "The full path of the forbidden-values list.",
