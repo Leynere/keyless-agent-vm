@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -1368,5 +1369,58 @@ func TestStopIsImmediate(t *testing.T) {
 	case <-ctx.Done():
 	case <-time.After(5 * time.Second):
 		t.Error("a request goes on without its client")
+	}
+}
+
+func TestUnpacking(t *testing.T) {
+	var l *lab
+	var got error
+	busy, free := make(chan bool), make(chan bool)
+	l = newLab(t, func(c *Config) {
+		c.Rules["api.example.com"] = &Rule{Admit: func(*http.Request) error { return nil }, Parts: func(r *http.Request) Unpack {
+			switch r.URL.Path {
+			case "/slow":
+				return func([]byte, int64, func(string, []byte) error) error { busy <- true; <-free; return nil }
+			case "/value":
+				return func([]byte, int64, func(string, []byte) error) error { return errors.New("this holds " + value) }
+			case "/stop":
+				return func(_ []byte, _ int64, each func(string, []byte) error) error {
+					l.stop(&values.Found{})
+					got = each("file", []byte("a"))
+					return got
+				}
+			}
+			return nil
+		}}
+	})
+	ended := make(chan int)
+	go func() { status, _ := l.send("POST", "https://api.example.com/slow", "a"); ended <- status }()
+	<-busy
+	if status, _ := l.send("POST", "https://api.example.com/other", "a"); status != 200 {
+		t.Errorf("a body that is not unpacked waits for one that is: %d", status)
+	}
+	free <- true
+	if status := <-ended; status != 200 {
+		t.Errorf("a body that is unpacked: %d", status)
+	}
+	if status, _ := l.send("POST", "https://api.example.com/value", "a"); status != 403 || strings.Contains(l.log.String(), value) || !strings.Contains(l.log.String(), hidden) {
+		t.Errorf("a refusal that quotes a value: %d %s", status, l.log.String())
+	}
+	if status, _ := l.send("POST", "https://api.example.com/stop", "a"); status == 200 || !errors.Is(got, errStopped) {
+		t.Errorf("the check goes on after a stop: %d %v", status, got)
+	}
+}
+
+func TestLargestContent(t *testing.T) {
+	l := newLab(t, func(c *Config) { c.MaxBody = 2 * maxWhole })
+	var small bytes.Buffer
+	w := gzip.NewWriter(&small)
+	_, _ = w.Write(bytes.Repeat([]byte("."), maxWhole+1))
+	_ = w.Close()
+	if status, _ := l.send("POST", "https://mcp.example.com/mcp", strings.Repeat(".", maxWhole+1)); status != 403 {
+		t.Errorf("a body that takes too much memory to check: %d", status)
+	}
+	if status, _ := l.send("POST", "https://mcp.example.com/mcp", small.String(), "Content-Encoding", "gzip"); status != 403 {
+		t.Errorf("the same, compressed: %d", status)
 	}
 }
