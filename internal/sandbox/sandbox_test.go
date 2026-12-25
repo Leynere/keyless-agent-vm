@@ -655,6 +655,35 @@ func TestWorkAfterDestroyBegan(t *testing.T) {
 	}
 }
 
+// A destroy that is refused leaves the VM as it found it.
+func TestRefusedDestroyStopsAgain(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	vm := filepath.Base(l.home(t))
+	l.archive = pack(t, "a", tar.TypeSymlink)
+	if err := l.Destroy(ctx, "dev", false); err == nil || l.vms[vm] != runtime.Running {
+		t.Errorf("the agents at work are stopped: %v, %v", err, l.vms)
+	}
+	if err := l.Manager.Stop(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Destroy(ctx, "dev", false); err == nil || !slices.Contains(l.calls, "start") || l.vms[vm] != runtime.Stopped {
+		t.Errorf("refused: %v, %v", err, l.vms)
+	}
+	if f, err := manifest.Look(l.Dir, "dev"); err != nil || f.Checked {
+		t.Errorf("whatever starts it again, it would not be checked first: %v", err)
+	}
+	l.calls = nil
+	short, cancel := context.WithCancel(ctx)
+	l.hangs = true
+	time.AfterFunc(20*time.Millisecond, cancel)
+	if err := l.Destroy(short, "dev", false); err == nil || !slices.Contains(l.calls, "run") || l.vms[vm] != runtime.Stopped {
+		t.Errorf("interrupted: %v, %v, %v", err, l.calls, l.vms)
+	}
+}
+
 // A forced destroy that could not collect, then could not delete the VM, leaves it stopped, shown and unused.
 func TestForcedHalfWay(t *testing.T) {
 	l, ctx := newLab(t), t.Context()

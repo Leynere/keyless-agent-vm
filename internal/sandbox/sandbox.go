@@ -269,8 +269,8 @@ func (m *Manager) destroy(ctx context.Context, f *manifest.Manifest, force bool)
 
 // leave checks that no work is lost with the VM, collects the transcripts, and leaves the VM stopped: nothing happens in it
 // between what was looked at and its end. If destroy ends there, and somebody starts then stops the VM without the CLI, the
-// next destroy does not see it.
-func (m *Manager) leave(ctx context.Context, f *manifest.Manifest, force bool) error {
+// next destroy does not see it. A VM that was stopped is stopped again when it fails.
+func (m *Manager) leave(ctx context.Context, f *manifest.Manifest, force bool) (err error) {
 	states, err := m.Runtime.States(ctx)
 	if err != nil {
 		return err
@@ -287,6 +287,11 @@ func (m *Manager) leave(ctx context.Context, f *manifest.Manifest, force bool) e
 		if err := m.wake(ctx, f); err != nil {
 			return err
 		}
+		defer func() {
+			if err != nil { // also when the command was interrupted
+				err = errors.Join(err, clearMark(f, &f.Checked), m.halt(context.WithoutCancel(ctx), f.VM()))
+			}
+		}()
 	default:
 		if f.Collected {
 			return nil
