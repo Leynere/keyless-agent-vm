@@ -175,6 +175,10 @@ func (f *fake) Run(ctx context.Context, vm string, in io.Reader, out io.Writer, 
 		_, err := out.Write(pack(f.t, "a.jsonl", tar.TypeReg))
 		return err
 	}
+	if goruntime.GOOS != "linux" { // the tar of macOS lacks this option of the VM's: TestScripts covers it
+		command = slices.Clone(command)
+		command[2] = strings.Replace(script, " --hard-dereference", "", 1)
+	}
 	c := exec.CommandContext(ctx, command[0], command[1:]...) //nolint:gosec // the scripts of this package
 	c.Stdin, c.Stdout, c.Stderr = in, out, f.t.Output()
 	c.Env = append(os.Environ(), "HOME="+filepath.Join(f.root, vm), "GIT_CONFIG_NOSYSTEM=1", "GIT_CEILING_DIRECTORIES="+f.root)
