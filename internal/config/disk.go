@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/Leynere/keyless-agent-vm/internal/disk"
 )
@@ -51,12 +52,7 @@ func (s *Settings) OnDisk() error {
 }
 
 func holds(above []fs.FileInfo, folder fs.FileInfo) bool {
-	for _, a := range above {
-		if os.SameFile(a, folder) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(above, func(a fs.FileInfo) bool { return os.SameFile(a, folder) })
 }
 
 // chain gives a folder and all those above it.

@@ -597,7 +597,6 @@ func TestWorkAfterDestroyBegan(t *testing.T) {
 		t.Errorf("%v, %d", err, checks)
 	}
 	// A forced destroy that collected nothing and did not end, then a stop: the next one looks at the VM.
-	l.fail = ""
 	if err := l.Manager.Create(ctx, "dev"); err != nil {
 		t.Fatal(err)
 	}

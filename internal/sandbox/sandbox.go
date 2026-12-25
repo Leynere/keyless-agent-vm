@@ -109,21 +109,24 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 		return err
 	}
 	defer f.Close()
-	if f.Collected { // it will hold new work: a destroy that was interrupted begins again
-		f.Collected = false
-		if err := f.Save(); err != nil {
-			return err
-		}
+	if err := clearMark(f, &f.Collected); err != nil { // it will hold new work: a destroy that was interrupted begins again
+		return err
 	}
 	return m.start(ctx, f)
 }
 
+// clearMark takes back a mark of the manifest, on the disk too, before anything relies on its absence.
+func clearMark(f *manifest.Manifest, mark *bool) error {
+	if !*mark {
+		return nil
+	}
+	*mark = false
+	return f.Save()
+}
+
 func (m *Manager) start(ctx context.Context, f *manifest.Manifest) error {
-	if f.Checked { // if this command dies here, the VM runs and nobody has checked it
-		f.Checked = false
-		if err := f.Save(); err != nil {
-			return err
-		}
+	if err := clearMark(f, &f.Checked); err != nil { // if this command dies here, the VM runs and nobody has checked it
+		return err
 	}
 	if err := m.Runtime.Start(ctx, f.VM()); err != nil {
 		return err
@@ -248,11 +251,8 @@ func (m *Manager) leave(ctx context.Context, f *manifest.Manifest, force bool) e
 	}
 	switch states[f.VM()] {
 	case runtime.Running:
-		if f.Collected { // it ran since: what was looked at is no more what it holds
-			f.Collected = false
-			if err := f.Save(); err != nil {
-				return err
-			}
+		if err := clearMark(f, &f.Collected); err != nil { // it ran since: what was looked at is no more what it holds
+			return err
 		}
 	case runtime.Stopped:
 		if f.Collected {
