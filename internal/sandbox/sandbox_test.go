@@ -39,6 +39,7 @@ type fake struct {
 	hanging string // the call that never ends by itself
 	boots   bool   // a start that hangs has the VM run first
 	onRun   func(script string)
+	onAudit func()
 }
 
 func (f *fake) call(name string) error {
@@ -110,6 +111,9 @@ func (f *fake) States(context.Context) (map[string]runtime.State, error) {
 }
 
 func (f *fake) Audit(ctx context.Context, _ string) error {
+	if f.onAudit != nil {
+		f.onAudit()
+	}
 	return errors.Join(f.hang(ctx, "audit"), f.call("audit"))
 }
 
@@ -589,6 +593,36 @@ func TestStartCutShort(t *testing.T) {
 		if err := cut(); err == nil || !slices.Contains(l.calls, "stop") || l.vms[filepath.Base(l.home(t))] != runtime.Stopped {
 			t.Errorf("%s: %v, %v, %v", name, err, l.calls, l.vms)
 		}
+	}
+}
+
+// Nor does one whose self-test cannot be written down, on a full disk for instance.
+func TestStartNotRecorded(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := errors.Join(l.Manager.Create(ctx, "dev"), l.Manager.Stop(ctx, "dev")); err != nil {
+		t.Fatal(err)
+	}
+	vm, taken := filepath.Base(l.home(t)), filepath.Join(l.Dir, "dev.json.new")
+	for name, start := range map[string]func() error{
+		"start":   func() error { return l.Manager.Start(ctx, "dev") },
+		"destroy": func() error { return l.Destroy(ctx, "dev", false) },
+	} {
+		l.calls = nil
+		l.onAudit = func() { // a folder is where the manifest is written first
+			if err := os.Mkdir(taken, 0o700); err != nil {
+				t.Error(err)
+			}
+		}
+		if err := start(); err == nil || !slices.Contains(l.calls, "audit") || l.vms[vm] != runtime.Stopped {
+			t.Errorf("%s: %v, %v, %v", name, err, l.calls, l.vms)
+		}
+		l.onAudit = nil
+		if err := os.Remove(taken); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(l.Manager.Start(ctx, "dev"), l.Manager.Terminal(ctx, "dev")); err != nil {
+		t.Errorf("it does not start once there is room: %v", err)
 	}
 }
 

@@ -137,7 +137,11 @@ func (m *Manager) start(ctx context.Context, f *manifest.Manifest) error {
 		return err
 	}
 	f.Checked = true
-	return f.Save()
+	if err := f.Save(); err != nil {
+		f.Checked = false
+		return errors.Join(fmt.Errorf("the self-test was not recorded, so the VM is stopped: %w", err), m.halt(context.WithoutCancel(ctx), f.VM()))
+	}
+	return nil
 }
 
 // Stop stops a sandbox, which keeps its disk.
