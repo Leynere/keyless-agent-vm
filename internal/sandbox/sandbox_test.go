@@ -910,6 +910,28 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 	}
 	in(`rm -rf "$HOME/work/x"*; mkdir "$HOME/work/broken"; echo gitdir: /none > "$HOME/work/broken/.git"`)
 	check("./broken: cannot be read by git")
+	if os.Geteuid() != 0 { // root reads any folder
+		path, bin := os.Getenv("PATH"), t.TempDir()
+		sudo := func(script string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(bin, "sudo"), []byte("#!/bin/sh\n"+script), 0o700); err != nil { //nolint:gosec // it is run
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", bin+":"+path)
+		in(`mkdir -p "$HOME/work/data/base"; chmod 000 "$HOME/work/data"`)
+		sudo("exit 1")
+		check("./data: cannot be read")
+		check("./broken: cannot be read by git") // the search goes on
+		in(`mv "$HOME/work/broken" "$HOME/broken"`)
+		// One that opens the folder for as long as its command runs.
+		sudo(`shift; chmod 700 "$HOME/work/data"; "$@"; s=$?; chmod 000 "$HOME/work/data"; exit $s`)
+		check("")
+		in(`chmod 700 "$HOME/work/data"; git init -q "$HOME/work/data/base/clone"; chmod 000 "$HOME/work/data"`)
+		check("./data: cannot be read")
+		in(`chmod 700 "$HOME/work/data"; rm -rf "$HOME/work/data"; mv "$HOME/broken" "$HOME/work/broken"`)
+		t.Setenv("PATH", path)
+	}
 
 	in(`mkdir -p "$HOME/.claude/projects/p"; cd "$HOME/.claude/projects/p"; echo a > a.jsonl; echo b > -b.jsonl; ln -s /etc/passwd link; ln -s /etc dir`)
 	f, err := manifest.Look(l.Dir, "dev")

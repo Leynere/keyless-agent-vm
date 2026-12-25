@@ -47,7 +47,9 @@ tar -cf - --null --no-recursion -T "$list"
 	// unpushed gives a line for each clone of ~/work that holds something its remote does not. A commit is safe if a remote
 	// holds it now, which the remote is asked, or if git's journal (the reflog) says that it came from there and was not made
 	// here: a pull request changed since, or the old commit of a shallow clone. Any other counts, whoever made it and however.
-	// A bare repository is looked at too, unless it is a file of the clone around it, such as a test's.
+	// A bare repository is looked at too, unless it is a file of the clone around it, such as a test's. A folder closed to
+	// the agent's user, such as the data of a database in a container, is searched for clones with sudo, and named if it holds
+	// one or if sudo cannot tell.
 	//
 	// It needs the network: without it, a commit that only the remote can answer for counts. So does a commit fetched by its
 	// number, and a branch pushed from a shallow clone that somebody continued.
@@ -58,7 +60,12 @@ tar -cf - --null --no-recursion -T "$list"
 	// is elsewhere and that never held anything.
 	unpushed = `[ -d "$HOME/work" ] || exit 0
 cd "$HOME/work" || exit 2
-find . \( -name .git -prune -o -type f -name HEAD \) -exec sh -c '
+find . \( -type d \( ! -readable -o ! -executable \) -prune -o -name .git -prune -o -type f -name HEAD \) -exec sh -c '
+if [ -d "$1" ] && ! { [ -r "$1" ] && [ -x "$1" ]; }; then
+  s=$(sudo -n find "$1" \( -name .git -o -type f -name HEAD \) -print -quit 2>/dev/null) && [ -z "$s" ] ||
+    printf "%s: cannot be read, and may hold a clone\n" "$1"
+  exit 0
+fi
 g() { git -C "$d" "$@" 2>/dev/null; }
 bad=", cannot be read by git"
 w=
