@@ -167,7 +167,7 @@ func TestTangled(t *testing.T) {
 	} {
 		body := []byte(strings.Repeat(unit, (1<<17)/len(unit)))
 		err := l.Body("", body, 2<<20, true)
-		s := search{List: l, left: effort(body)}
+		s := search{List: l, left: effort(len(body))}
 		if s.find(body, 0); s.left < -4*len(body) {
 			t.Errorf("%s: %d bytes read past the limit", name, -s.left)
 		}
@@ -192,9 +192,9 @@ func TestTangled(t *testing.T) {
 		"noise": string(noise), "an archive": archive.String(), "an archive sent as JSON": `{"message":"a%0Ab\n\u00e9","content":"` + b64(string(noise)) + `"}`,
 		"source code": strings.Repeat(own, 1+(1<<15)/len(own)),
 	} {
-		s := search{List: l, left: effort([]byte(body))}
+		s := search{List: l, left: effort(len(body))}
 		s.find([]byte(body), 0)
-		if times := (effort([]byte(body)) - s.left) / len(body); times > 40 { // whatever the size
+		if times := (effort(len(body)) - s.left) / len(body); times > 40 { // whatever the size
 			t.Errorf("%s: %d times its size are read", name, times)
 		}
 		if err := l.Body("", []byte(body), 20<<20, true); err != nil {
@@ -462,5 +462,33 @@ func TestHex(t *testing.T) {
 		if _, ok := hex([]byte(in), 0, 4); ok {
 			t.Errorf("%q is read", in)
 		}
+	}
+}
+
+func TestSharedEffort(t *testing.T) {
+	l, err := Parse(strings.NewReader("zone-of-tests\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	part := []byte(strings.Repeat("a text ", 10_000))
+	all := l.Effort(0) // a megabyte
+	n := 0
+	for ; n < 1000; n++ {
+		if err := l.Part(all, part, false); err != nil {
+			if !errors.Is(err, errLong) {
+				t.Errorf("%v", err)
+			}
+			break
+		}
+	}
+	if n < 2 || n > 1<<20/len(part) {
+		t.Errorf("%d parts of %d bytes are checked", n, len(part))
+	}
+	var found *Found
+	if err := l.Part(l.Effort(0), []byte("in zone-of-tests"), true); !errors.As(err, &found) {
+		t.Errorf("a value in a part: %v", err)
+	}
+	if err := l.Part(l.Effort(0), []byte("\x00"), false); err == nil {
+		t.Error("a part that cannot be read passes")
 	}
 }

@@ -122,7 +122,7 @@ Said plainly, so that nobody counts on it.
 | N8 | Data leaked on purpose, encoded so that the check misses it: slowly through reads, or through any write; freely with `network.mode: open`. The log shows hosts and lengths, not the data |
 | N9 | An API that acts on a GET, with an attacker's login in the URL or a header |
 | N10 | A `network.write` host marked `any: true` |
-| N11 | Uploads the proxy cannot read, where the config lets them through (`network.unreadable: allow`). Without it, still a binary file under 4 KB sent in base64, unless it is a common archive: keys, signatures and icons look the same. Also a larger one cut in lines unlike those of PEM and MIME: a list of names looks the same |
+| N11 | Uploads the proxy cannot read, where the config lets them through (`network.unreadable: allow`). Without it, still a binary file under 4 KB sent in base64, unless it is a common archive: keys, signatures and icons look the same. Also a larger one cut in lines unlike those of PEM and MIME: a list of names looks the same. In a `git push`, also a value cut between a folder's name and the names in it |
 | N12 | What the agents send to their providers: the conversation, so what they read, unchecked |
 | N13 | Claude Code's telemetry and error reporting, left on because remote control needs them: the calls the proxy has to pass go to hosts shared by many customers (F2) |
 | N14 | What Claude runs on Anthropic's servers, such as web search: it reaches the internet whatever the sandbox's network (F2) |

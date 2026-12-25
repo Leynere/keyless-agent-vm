@@ -91,14 +91,23 @@ func (e *Unreadable) Error() string {
 // base64. A value is not looked for when its entry names one of the services the request goes to. For a service where what
 // is written can become public, such as GitHub, the caller names none.
 func (l *List) Check(where string, content []byte, to ...string) error {
-	_, err := l.check(where, content, to)
+	_, err := l.check(where, content, to, nil)
 	return err
 }
 
 // check also says whether the content holds, in base64, a file that cannot be read.
-func (l *List) check(where string, content []byte, to []string) (packed bool, err error) {
-	s := search{List: l, to: to, left: effort(content)}
+func (l *List) check(where string, content []byte, to []string, shared *Effort) (packed bool, err error) {
+	s := search{List: l, to: to, left: effort(len(content))}
+	if shared != nil {
+		s.left = min(s.left, shared.left)
+	}
+	before := s.left
 	s.find(content, 0)
+	if shared != nil {
+		if shared.left -= before - s.left; s.left < 0 && s.found == 0 && shared.left < 0 {
+			return s.packed, errLong
+		}
+	}
 	switch {
 	case s.found > 0:
 		return s.packed, &Found{s.found, where}
@@ -111,7 +120,7 @@ func (l *List) check(where string, content []byte, to []string) (packed bool, er
 // Holds says whether a text holds a value, whatever it is sent to, or cannot be read whole: for the log. It always looks to
 // the end, so the time it takes tells the sandbox nothing.
 func (l *List) Holds(text string) bool {
-	s := search{List: l, all: true, left: effort([]byte(text))}
+	s := search{List: l, all: true, left: effort(len(text))}
 	s.find([]byte(text), 0)
 	return s.found > 0 || s.left < 0
 }
@@ -123,7 +132,15 @@ var errTangled = errors.New("this request has too many encodings one inside anot
 
 // effort is how many bytes may be read, decoded ones included, to check a content. Code and archives take up to 25 times
 // their size.
-func effort(content []byte) int { return 1<<20 + 50*len(content) }
+func effort[T int | int64](size T) int { return 1<<20 + 50*int(size) }
+
+// Effort is what may be read, decoded bytes included, to check all the parts of one content.
+type Effort struct{ left int }
+
+// Effort gives what checking a content of some size, with all its parts, may take.
+func (*List) Effort(size int64) *Effort { return &Effort{effort(size)} }
+
+var errLong = errors.New("this takes too long to be checked against the forbidden values: send less at a time")
 
 type search struct {
 	*List
@@ -200,13 +217,22 @@ func (s *search) decode(b []byte, each func([]byte)) {
 // archive or a large binary file in base64, could hide a value: it is refused as Unreadable, unless allow says that this
 // sandbox may send it (network.unreadable), and looked through all the same.
 func (l *List) Body(encoding string, body []byte, limit int64, allow bool, to ...string) error {
-	plain, err := decompress(encoding, body, limit)
+	plain, err := Decompress(encoding, body, limit)
+	return l.judge(body, plain, err, allow, to, nil)
+}
+
+// Part checks one of the parts that a body was unpacked into, as Body does. They share an effort.
+func (l *List) Part(effort *Effort, part []byte, allow bool, to ...string) error {
+	return l.judge(part, part, nil, allow, to, effort)
+}
+
+func (l *List) judge(body, plain []byte, err error, allow bool, to []string, effort *Effort) error {
 	if err == nil && (!utf8.Valid(plain) || bytes.IndexByte(plain, 0) >= 0) {
 		err = &Unreadable{"it is not text"}
 	}
-	packed, wrong := l.check("body", body, to)
+	packed, wrong := l.check("body", body, to, effort)
 	if wrong == nil && !bytes.Equal(body, plain) {
-		packed, wrong = l.check("body", plain, to)
+		packed, wrong = l.check("body", plain, to, effort)
 	}
 	switch {
 	case wrong != nil:

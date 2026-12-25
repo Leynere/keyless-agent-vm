@@ -71,12 +71,13 @@ type Proxy struct {
 	tunnels *tunnels
 	connect func(context.Context, netip.AddrPort) (net.Conn, error)
 
-	held   *budget       // by the bodies being checked or sent
-	flying chan struct{} // the requests and tunnels at work at one time
-	queue  chan struct{} // those that wait for a place there
-	out    chan struct{} // the connections to servers, from the first try to their end
-	checks chan struct{} // the heads and bodies checked at one time: a crafted one takes a processor for a while
-	wait   time.Duration // halfTime, but in the tests
+	held    *budget       // by the bodies being checked or sent
+	flying  chan struct{} // the requests and tunnels at work at one time
+	queue   chan struct{} // those that wait for a place there
+	out     chan struct{} // the connections to servers, from the first try to their end
+	unpacks chan struct{} // the pushes unpacked at one time: one, since it takes a few hundred megabytes
+	checks  chan struct{} // the heads and bodies checked at one time: a crafted one takes a processor for a while
+	wait    time.Duration // halfTime, but in the tests
 
 	mu      sync.Mutex
 	stopped bool
@@ -96,7 +97,7 @@ func New(c Config) (*Proxy, error) {
 		Config: c, stopped: c.Stopped,
 		tunnels: &tunnels{ready: make(chan net.Conn), closed: make(chan struct{})},
 		held:    &budget{left: 4 * c.MaxBody, freed: make(chan struct{})},
-		flying:  make(chan struct{}, maxFlying), queue: make(chan struct{}, maxQueue), out: make(chan struct{}, maxOut), checks: make(chan struct{}, max(1, runtime.NumCPU()/4)), wait: halfTime,
+		flying:  make(chan struct{}, maxFlying), queue: make(chan struct{}, maxQueue), out: make(chan struct{}, maxOut), checks: make(chan struct{}, max(1, runtime.NumCPU()/4)), unpacks: make(chan struct{}, 1), wait: halfTime,
 	}
 	p.running, p.cut = context.WithCancel(context.Background())
 	dialer := &net.Dialer{Timeout: 15 * time.Second}
@@ -118,6 +119,9 @@ func New(c Config) (*Proxy, error) {
 			if r.StatusCode == http.StatusSwitchingProtocols { // Go's proxy leaves it open when nobody asked for it
 				body := r.Body
 				context.AfterFunc(r.Request.Context(), func() { _ = body.Close() })
+			}
+			if rule := p.Rules[r.Request.URL.Hostname()]; rule != nil && rule.Answer != nil {
+				return rule.Answer(r)
 			}
 			return nil
 		},
@@ -267,11 +271,36 @@ func forSandbox(err error) error {
 }
 
 func refuse(w http.ResponseWriter, r *http.Request, status int, why error) {
+	refuseBy(nil, w, r, status, why)
+}
+
+func refuseBy(rule *Rule, w http.ResponseWriter, r *http.Request, status int, why error) {
 	if r.ProtoMajor == 1 && r.ContentLength != 0 {
 		w.Header().Set("Connection", "close") // or Go's server waits for the body before it answers
 	}
-	http.Error(w, "keyless-agent-vm: "+why.Error(), status)
+	text := "keyless-agent-vm: " + why.Error()
+	if rule != nil && rule.Refusal != nil {
+		var body []byte
+		if h, ok := r.Body.(*heldBody); ok {
+			body = h.all
+		}
+		if own, kind, answer := rule.Refusal(r, body, text); own != 0 {
+			w.Header().Set("Content-Type", kind)
+			w.WriteHeader(own)
+			_, _ = w.Write(answer)
+			return
+		}
+	}
+	http.Error(w, text, status)
 }
+
+// heldBody is a body that was read whole.
+type heldBody struct {
+	io.Reader
+	all []byte
+}
+
+func (*heldBody) Close() error { return nil }
 
 // serveOuter takes what the sandbox sends to its proxy: plain HTTP requests, and the tunnels of everything else.
 func (p *Proxy) serveOuter(w http.ResponseWriter, r *http.Request) {
@@ -442,7 +471,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host strin
 		r.URL.Path = "/" // http://example.com is http://example.com/
 	}
 	urls := fullURLs(r, host, port)
-	give, err := p.admit(answer, r, rule, host, port)
+	give, asks, err := p.admit(answer, r, rule, host, port)
 	defer give()
 	var found *values.Found
 	if errors.As(err, &found) {
@@ -462,13 +491,16 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host strin
 		}
 		line = append(line, "path", shown)
 	}
+	if asks != "" {
+		line = append(line, "asks", p.shown(asks))
+	}
 	if err != nil {
 		if found != nil {
 			line = append(line, "list_line", found.Line, "where", found.Where)
 			err = errStopped
 		}
 		p.Log.Info("refused", append(line, "why", err.Error())...)
-		refuse(answer, r, http.StatusForbidden, err)
+		refuseBy(rule, answer, r, http.StatusForbidden, err)
 		return
 	}
 	line = append(line, "held_ms", time.Since(start).Milliseconds())
@@ -511,11 +543,11 @@ func method(m string) string {
 }
 
 // admit applies the rules to a request, and changes it into what may leave. The function it gives back frees the memory of
-// the body, at the end of the request.
-func (p *Proxy) admit(w http.ResponseWriter, r *http.Request, rule *Rule, host string, port uint16) (func(), error) {
+// the body, at the end of the request. asks is what the rule says of the body.
+func (p *Proxy) admit(w http.ResponseWriter, r *http.Request, rule *Rule, host string, port uint16) (give func(), asks string, err error) {
 	none := func() {}
 	if p.Open && rule == nil {
-		return none, nil // plain HTTP, like what passes in a tunnel
+		return none, "", nil // plain HTTP, like what passes in a tunnel
 	}
 	exempt := []string{host} // its own name, in a request to it
 	if rule != nil {
@@ -524,27 +556,33 @@ func (p *Proxy) admit(w http.ResponseWriter, r *http.Request, rule *Rule, host s
 	// The values come first. After any other refusal, the time that one takes would tell a right guess from a wrong one.
 	if rule == nil || !rule.Unchecked {
 		if err := p.checkHead(r, fullURLs(r, host, port), exempt); err != nil {
-			return none, err
+			return none, "", err
 		}
 	}
 	if err := check(r); err != nil {
-		return none, err
+		return none, "", err
 	}
 	dropHop(r.Header)
 	switch {
 	case (rule == nil || rule.Plain) && port < 1024 && port != 80 && port != 443:
-		return none, errors.New("only the ports 80, 443 and from 1024 speak HTTP")
+		return none, "", errors.New("only the ports 80, 443 and from 1024 speak HTTP")
 	case rule == nil:
-		return none, admitRead(r)
+		return none, "", AdmitRead(r)
 	case !rule.Plain && (r.URL.Scheme != "https" || port != 443):
-		return none, errors.New("this host takes the sandbox's login: only over HTTPS, on port 443")
+		return none, "", errors.New("this host takes the sandbox's login: only over HTTPS, on port 443")
 	}
 	r.Header.Del("Expect") // Go's server has answered it
 	encoding := strings.Join(r.Header["Content-Encoding"], ",")
-	if err := rule.Admit(r); err != nil || rule.Unchecked || r.ContentLength == 0 {
-		return none, err
+	if err := rule.Admit(r); err != nil || rule.Unchecked {
+		return none, "", err
 	}
-	return p.holdBody(w, r, encoding, exempt)
+	if r.ContentLength == 0 {
+		if rule.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			asks, err = rule.Body(r, nil)
+		}
+		return none, asks, err
+	}
+	return p.holdBody(w, r, rule, encoding, exempt)
 }
 
 // turn waits for one of the few places to check in, so that a sandbox cannot take every processor.
@@ -589,18 +627,26 @@ func (p *Proxy) checkHead(r *http.Request, urls string, exempt []string) error {
 	return nil
 }
 
+const (
+	// maxWhole is the largest content that is checked in one piece, once decompressed: it takes about 12 times its size in
+	// memory.
+	maxWhole = 20 << 20
+	// unpacked is how many times its largest body the proxy unpacks to check it: a push of text takes 3 to 10 times its size.
+	unpacked = 10
+)
+
 // holdBody reads a body whole and checks it.
-func (p *Proxy) holdBody(w http.ResponseWriter, r *http.Request, encoding string, exempt []string) (func(), error) {
+func (p *Proxy) holdBody(w http.ResponseWriter, r *http.Request, rule *Rule, encoding string, exempt []string) (_ func(), asks string, _ error) {
 	large := errors.New("the body is too large to be checked, or was cut")
 	size := r.ContentLength
 	if size < 0 {
 		size = p.MaxBody
 	}
 	if size > p.MaxBody {
-		return func() {}, large
+		return func() {}, "", large
 	}
 	if err := p.held.take(r.Context(), size); err != nil {
-		return func() {}, large
+		return func() {}, "", large
 	}
 	give := sync.OnceFunc(func() { p.held.give(size) })
 	control := http.NewResponseController(w)
@@ -617,17 +663,61 @@ func (p *Proxy) holdBody(w http.ResponseWriter, r *http.Request, encoding string
 		<-ended
 	}
 	if err != nil {
-		return give, large
+		return give, "", large
 	}
 	p.held.give(size - int64(len(body)))
 	size = int64(len(body))
-	r.Body, r.ContentLength, r.TransferEncoding = io.NopCloser(bytes.NewReader(body)), size, nil
+	r.Body, r.ContentLength, r.TransferEncoding = &heldBody{bytes.NewReader(body), body}, size, nil
+	var unpack Unpack
+	if rule.Parts != nil {
+		unpack = rule.Parts(r)
+	}
+	if unpack != nil {
+		select {
+		case p.unpacks <- struct{}{}:
+			defer func() { <-p.unpacks }()
+		case <-r.Context().Done():
+			return give, "", errStopped
+		}
+	}
 	done, err := p.turn(r.Context())
 	if err != nil {
-		return give, err
+		return give, "", err
 	}
 	defer done()
-	return give, p.Values.Body(encoding, body, p.MaxBody, p.Unreadable, exempt...)
+	limit := min(p.MaxBody, maxWhole)
+	switch {
+	case unpack != nil:
+		effort := p.Values.Effort(p.MaxBody) // for all the parts: each small one could take a second
+		err = unpack(body, unpacked*p.MaxBody, func(what string, content []byte) error {
+			if r.Context().Err() != nil {
+				return errStopped
+			}
+			err := p.Values.Part(effort, content, p.Unreadable, exempt...)
+			var found *values.Found
+			if errors.As(err, &found) {
+				found.Where = what
+			}
+			return err
+		})
+	case size > limit:
+		return give, "", large
+	default:
+		err = p.Values.Body(encoding, body, limit, p.Unreadable, exempt...)
+	}
+	if err != nil || rule.Body == nil {
+		return give, "", err
+	}
+	if unpack != nil {
+		asks, err = rule.Body(r, body)
+		return give, asks, err
+	}
+	plain, err := values.Decompress(encoding, body, limit)
+	if err != nil {
+		return give, "", err
+	}
+	asks, err = rule.Body(r, plain)
+	return give, asks, err
 }
 
 func (p *Proxy) selfTest(w http.ResponseWriter, r *http.Request) {

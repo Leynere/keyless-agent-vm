@@ -9,9 +9,9 @@ import (
 	"strings"
 )
 
-// decompress reads a body as its Content-Encoding header says, several encodings included, up to a limit: a few bytes can
+// Decompress reads a body as its Content-Encoding header says, several encodings included, up to a limit: a few bytes can
 // grow to fill the memory. What it could read comes with the error.
-func decompress(encoding string, body []byte, limit int64) ([]byte, error) {
+func Decompress(encoding string, body []byte, limit int64) ([]byte, error) {
 	names := strings.Split(encoding, ",")
 	for i := len(names) - 1; i >= 0; i-- { // the last one named was applied last
 		packed, headers := bytes.NewReader(body), 0

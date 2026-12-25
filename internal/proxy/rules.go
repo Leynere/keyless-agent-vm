@@ -20,6 +20,18 @@ type Rule struct {
 	// Admit refuses a request, or makes it one that the sandbox may send: on a host that takes a login, it removes every one
 	// the request carries and adds the sandbox's own.
 	Admit func(*http.Request) error
+	// Body refuses a write for what its body asks, or says it in a few words for the log. It gets the body decompressed, or
+	// nothing where there is none, once the forbidden values were looked for: no setting lets through a body it cannot read.
+	Body func(r *http.Request, body []byte) (asks string, err error)
+	// Parts is for a request whose body is in another format than text, and nil for any other request. What it gives back
+	// unpacks the body up to a limit, and hands over each content to look for the forbidden values in. One body is unpacked
+	// at a time.
+	Parts func(r *http.Request) Unpack
+	// Answer changes an answer before the sandbox gets it.
+	Answer func(*http.Response) error
+	// Refusal says why a request is refused in the way that its client shows, or gives no status for a page of text. The body
+	// is the one that was held, if any.
+	Refusal func(r *http.Request, body []byte, why string) (status int, kind string, answer []byte)
 	// Services are the names a forbidden value can have next to it in the list, for which it is not looked for here. None for
 	// a service where something can become public.
 	Services []string
@@ -32,8 +44,11 @@ type Rule struct {
 	LogPath bool
 }
 
-// admitRead is the rule of the internet at large: read, and nothing that could make of a read a two-way channel.
-func admitRead(r *http.Request) error {
+// Unpack hands over each content of a body, and stops at the first error of each.
+type Unpack func(body []byte, limit int64, each func(what string, content []byte) error) error
+
+// AdmitRead is the rule of the internet at large: read, and nothing that could make of a read a two-way channel.
+func AdmitRead(r *http.Request) error {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return errors.New("only GET and HEAD pass here: this host is not one this sandbox can write to (network.write)")
 	}
@@ -53,7 +68,8 @@ var admitted = []string{
 // the revisions of 2025, which keep sessions.
 var mcp = []string{"Mcp-Protocol-Version", "Mcp-Method", "Mcp-Name", "Mcp-Session-Id", "Last-Event-Id"}
 
-func keepHeaders(r *http.Request, keep func(name string) bool) {
+// KeepHeaders drops the headers that are neither git's nor kept: every login that the sandbox sends is in one of them.
+func KeepHeaders(r *http.Request, keep func(name string) bool) {
 	for name := range r.Header {
 		if !slices.Contains(admitted, name) && !keep(name) {
 			r.Header.Del(name)
@@ -65,12 +81,12 @@ func keepHeaders(r *http.Request, keep func(name string) bool) {
 // does not know every way the host takes a login, so nothing can be sent to somebody else's account on it.
 func WriteHost(host string, open bool) *Rule {
 	return &Rule{Services: []string{host}, Plain: true, Admit: func(r *http.Request) error {
-		keepHeaders(r, func(name string) bool {
+		KeepHeaders(r, func(name string) bool {
 			return open && (slices.Contains(mcp, name) || strings.HasPrefix(name, "Mcp-Param-"))
 		})
 		switch {
 		case r.Method != http.MethodPost && (r.Method != http.MethodDelete || !open):
-			return admitRead(r)
+			return AdmitRead(r)
 		case open:
 			return nil
 		}
