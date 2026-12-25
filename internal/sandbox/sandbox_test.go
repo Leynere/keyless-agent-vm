@@ -37,7 +37,7 @@ type fake struct {
 	failed  error  // and how it ends
 	hangs   bool   // commands never end by themselves
 	hanging string // the call that never ends by itself
-	boots   bool   // a start that hangs has the VM run first
+	boots   bool   // a create or a start that hangs has the VM run first
 	onRun   func(script string)
 	onAudit func()
 }
@@ -61,7 +61,13 @@ func (f *fake) Check(_ context.Context, c *config.Sandbox) error {
 	return f.call("check")
 }
 
-func (f *fake) Create(_ context.Context, vm string, _ *config.Sandbox) error {
+func (f *fake) Create(ctx context.Context, vm string, _ *config.Sandbox) error {
+	if f.boots && f.hanging == "create" {
+		f.vms[vm] = runtime.Running
+	}
+	if err := f.hang(ctx, "create"); err != nil {
+		return err
+	}
 	if err := f.call("create"); err != nil {
 		return err
 	}
@@ -84,11 +90,14 @@ func (f *fake) Start(ctx context.Context, vm string) error {
 }
 
 func (f *fake) Stop(ctx context.Context, vm string) error {
-	if err := f.hang(ctx, "stop"); err != nil {
+	if err := errors.Join(ctx.Err(), f.hang(ctx, "stop")); err != nil {
 		return err
 	}
 	if err := f.call("stop"); err != nil {
 		return err
+	}
+	if f.vms[vm] == "" {
+		return errors.New("no such VM")
 	}
 	f.vms[vm] = runtime.Stopped
 	return nil
@@ -627,6 +636,79 @@ func TestStartNotRecorded(t *testing.T) {
 }
 
 // Between what destroy looked at and the end of the VM, nothing happens in it unseen.
+func TestCreateCutShort(t *testing.T) {
+	for name, cut := range map[string]func(*lab) error{
+		"interrupted": func(l *lab) error {
+			l.hanging, l.boots = "create", true
+			short, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			return l.Manager.Create(short, "dev")
+		},
+		"not recorded": func(l *lab) error {
+			l.onAudit = func() { write(t, filepath.Join(l.Dir, "dev.json.new", "x"), "") }
+			return l.Manager.Create(t.Context(), "dev")
+		},
+	} {
+		l := newLab(t)
+		if err := cut(l); err == nil || !slices.Contains(l.calls, "stop") || l.vms[filepath.Base(l.home(t))] != runtime.Stopped {
+			t.Errorf("%s: %v, %v, %v", name, err, l.calls, l.vms)
+		}
+		l = newLab(t)
+		l.fail = "stop"
+		if err := cut(l); err == nil || !strings.Contains(err.Error(), "may still run") {
+			t.Errorf("%s, and it does not stop: %v", name, err)
+		}
+	}
+	l := newLab(t)
+	l.fail = "create"
+	if err := l.Manager.Create(t.Context(), "dev"); err == nil || strings.Contains(err.Error(), "no such VM") {
+		t.Errorf("a VM that was never made: %v", err)
+	}
+}
+
+// A manifest that cannot be written, on a full disk for instance, does not keep a VM running.
+func TestNotRecorded(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	l.token(t)
+	l.fail = "revoke"
+	if err := l.Destroy(ctx, "dev", false); err == nil {
+		t.Fatal("a token that is not revoked is forgotten")
+	}
+	vm, taken := filepath.Base(l.home(t)), filepath.Join(l.Dir, "dev.json.new")
+	l.vms[vm], l.fail = runtime.Running, "" // started again outside the CLI
+	if err := os.Mkdir(taken, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Manager.Stop(ctx, "dev"); err == nil || !strings.Contains(err.Error(), "run stop dev again") || l.vms[vm] != runtime.Stopped {
+		t.Errorf("stop: %v, %v", err, l.vms)
+	}
+	l.vms[vm] = runtime.Running
+	if err := l.Destroy(ctx, "dev", false); err == nil || len(l.vms) != 1 || len(l.tokens) != 1 {
+		t.Errorf("destroyed without a trace: %v, %v, %v", err, l.vms, l.tokens)
+	}
+	l.fail = "delete"
+	if err := l.Destroy(ctx, "dev", true); err == nil || l.vms[vm] != runtime.Stopped || len(l.tokens) != 0 {
+		t.Errorf("forced, and the VM is not deleted: %v, %v, %v", err, l.vms, l.tokens)
+	}
+	l.fail, l.warned = "", nil
+	if err := l.Destroy(ctx, "dev", true); err != nil || len(l.vms) != 0 || len(l.warned) == 0 {
+		t.Errorf("forced: %v, %v, %v", err, l.vms, l.warned)
+	}
+	if _, err := manifest.Look(l.Dir, "dev"); err == nil {
+		t.Error("the manifest is left")
+	}
+	l = newLab(t)
+	if err := errors.Join(l.Manager.Create(ctx, "dev"), os.Mkdir(filepath.Join(l.Dir, "dev.json.new"), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Destroy(ctx, "dev", false); err == nil || len(l.vms) != 1 {
+		t.Errorf("deleted, and nothing says that it began: %v, %v", err, l.vms)
+	}
+}
+
 func TestWorkAfterDestroyBegan(t *testing.T) {
 	l, ctx := newLab(t), t.Context()
 	if err := l.Manager.Create(ctx, "dev"); err != nil {
@@ -1041,6 +1123,11 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 	check("./again: commits not pushed (a remote did not answer)")
 	in(`mv "$HOME/gone" "$HOME/remote"`)
 	check("")
+	// A commit of here put behind one that the remote holds, as people do to join an old history.
+	in(by + `git checkout -q --detach; git commit -q --allow-empty -m g; git tag old; git checkout -q -; git replace --graft HEAD old`)
+	check("./again: commits not pushed")
+	in(`cd "$HOME/work/again"; git replace -d HEAD >/dev/null; echo "$(git rev-parse HEAD) $(git rev-parse old)" > .git/info/grafts`)
+	check("./again: commits not pushed")
 	in(`rm -rf "$HOME/work/again"`)
 	check("")
 	in(`mkdir -p "$HOME/work/$(printf 'x\033[2Jy')"; cd "$HOME/work/x"*; git init -q; touch new`)
@@ -1101,6 +1188,22 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 		t.Error("transcripts behind a link are missed without a word")
 	}
 	in(`rm "$HOME/.claude/projects"; mv "$HOME/elsewhere" "$HOME/.claude/projects"`)
+	if os.Geteuid() != 0 {
+		in(`chmod 000 "$HOME/.claude"`)
+		if err := l.collect(ctx, f); err == nil {
+			t.Error("transcripts in a closed folder are missed without a word")
+		}
+		in(`chmod 700 "$HOME/.claude"`)
+	}
+	in(`mv "$HOME/.claude" "$HOME/elsewhere"`)
+	if err := l.collect(ctx, f); err != nil {
+		t.Errorf("an agent that never ran has no transcripts: %v", err)
+	}
+	in(`mv "$HOME/elsewhere" "$HOME/.claude"; mkdir -p "$HOME/inbox/folder"`)
+	if err := l.Run(ctx, vm, strings.NewReader("whole"), io.Discard, "sh", "-c", receive, "sh", "folder", "5"); err == nil {
+		t.Error("a file that a folder has the name of is accepted")
+	}
+	in(`rmdir "$HOME/inbox/folder"`)
 	if err := l.Run(ctx, vm, strings.NewReader("cut"), io.Discard, "sh", "-c", receive, "sh", "f", "11"); err == nil {
 		t.Error("a file cut on its way is accepted")
 	}

@@ -23,23 +23,27 @@ const (
 	// send writes one file or folder as a tar archive.
 	send = `cd "$HOME" && cd -- "$(dirname -- "$1")" && exec tar -cf - -- "./$(basename -- "$1")"`
 
-	// receive writes a file of so many bytes into ~/inbox, whole or not at all.
+	// receive writes a file of so many bytes into ~/inbox, whole or not at all. mv would put it inside a folder of its name.
 	receive = `set -e
 mkdir -p "$HOME/inbox"
 cd "$HOME/inbox"
 trap 'rm -f -- "./.$1.part"' EXIT
 cat > "./.$1.part"
 [ "$(wc -c < "./.$1.part")" -eq "$2" ]
+[ ! -d "./$1" ]
 mv -f -- "./.$1.part" "./$1"`
 
 	// transcripts writes the regular files of the folders given. tar says 1 for a file that grew meanwhile. A folder that
-	// is a link is not the agent's own: its files would be missed without a word.
+	// is a link is not the agent's own: its files would be missed without a word. So would those of a folder that only looks
+	// absent, since the one above it is closed to the agent's user.
 	transcripts = `cd "$HOME" || exit 2
 list=$(mktemp) || exit 2
 trap 'rm -f "$list"' EXIT
 for p in "$@"; do
   if [ -L "$p" ]; then exit 3; fi
-  if [ -e "$p" ]; then find "$p" -type f -print0 >> "$list" || exit 2; fi
+  if [ -e "$p" ]; then find "$p" -type f -print0 >> "$list" || exit 2; continue; fi
+  while [ ! -e "$p" ]; do p=$(dirname -- "$p"); done
+  if [ -d "$p" ] && [ ! -x "$p" ]; then exit 4; fi
 done
 tar -cf - --null --no-recursion -T "$list"
 [ $? -le 1 ]`
@@ -57,6 +61,8 @@ tar -cf - --null --no-recursion -T "$list"
 	//
 	// The locale is C, where any byte is text: in another, grep drops the names and messages that are not valid there.
 	//
+	// Nor does it follow git replace and the older grafts, which can put a commit of here behind one that the remote holds.
+	//
 	// It needs the network: without it, a commit that only the remote can answer for counts. So does a commit fetched by its
 	// number, and a branch pushed from a shallow clone that somebody continued.
 	//
@@ -64,7 +70,7 @@ tar -cf - --null --no-recursion -T "$list"
 	// remote since the last fetch, a folder reached by a link, the commits of a submodule or of a worktree whose folder was
 	// deleted, that a remote is itself a folder of the VM, and new files where core.bare was set by hand in a clone whose .git
 	// is elsewhere and that never held anything.
-	unpushed = `export LC_ALL=C
+	unpushed = `export LC_ALL=C GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null
 [ -d "$HOME/work" ] || exit 0
 cd "$HOME/work" || exit 2
 find . \( -type d \( ! -readable -o ! -executable \) -prune -o -name .git -prune -o -type f -name HEAD \) -exec sh -c '

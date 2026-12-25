@@ -51,13 +51,30 @@ func (m *Manager) create(ctx context.Context, c *config.Sandbox) error {
 	}
 	defer f.Close()
 	if err := m.Runtime.Create(ctx, f.VM(), c); err != nil {
-		return fmt.Errorf("the VM was not made: %w\nRun destroy %s to remove what is left", err, c.Name)
+		return errors.Join(fmt.Errorf("the VM was not made: %w\nRun destroy %s to remove what is left", err, c.Name), m.abandon(ctx, f.VM()))
 	}
 	if err := m.audit(ctx, f.VM()); err != nil {
 		return err
 	}
 	f.Ready, f.Checked = true, true
-	return f.Save()
+	if err := f.Save(); err != nil {
+		return errors.Join(fmt.Errorf("the sandbox was not recorded, so the VM is stopped: %w\nRun destroy %s", err, c.Name), m.abandon(ctx, f.VM()))
+	}
+	return nil
+}
+
+// abandon stops a VM whose create did not go to its end: it may run, and nobody could use it.
+func (m *Manager) abandon(ctx context.Context, vm string) error {
+	ctx, end := context.WithTimeout(context.WithoutCancel(ctx), m.Patience.Stop)
+	defer end()
+	err := m.Runtime.Stop(ctx, vm)
+	if err == nil {
+		return nil
+	}
+	if states, unknown := m.Runtime.States(ctx); unknown == nil && states[vm] != runtime.Running {
+		return nil // there was nothing to stop
+	}
+	return fmt.Errorf("the VM may still run: %w", err)
 }
 
 // audit stops a VM that is not as closed as it was made.
@@ -153,10 +170,11 @@ func (m *Manager) Stop(ctx context.Context, name string) error {
 	defer f.Close()
 	// Whatever starts it again, it is checked first, and destroy looks at it.
 	f.Checked, f.Collected = false, false
-	if err := f.Save(); err != nil {
-		return err
+	err = f.Save()
+	if err != nil { // a full disk, for instance, is no reason to let it run
+		err = fmt.Errorf("the stop was not recorded, so a destroy could miss new work: run stop %s again first: %w", name, err)
 	}
-	return m.Runtime.Stop(ctx, f.VM())
+	return errors.Join(err, m.Runtime.Stop(ctx, f.VM()))
 }
 
 // open gives a sandbox whose create went to its end.
@@ -247,7 +265,10 @@ func (m *Manager) destroy(ctx context.Context, f *manifest.Manifest, force bool)
 		}
 		f.Destroying = true
 		if err := f.Save(); err != nil {
-			return err
+			if !force {
+				return err
+			}
+			m.Warn(err.Error())
 		}
 		if err := m.sweep(f); err != nil {
 			m.Warn(err.Error())
@@ -265,7 +286,10 @@ func (m *Manager) destroy(ctx context.Context, f *manifest.Manifest, force bool)
 			return fmt.Errorf("the %s %s is not deleted: %w\nRun destroy %s again", r.Kind, r.ID, err, f.Name)
 		}
 		if err := f.Drop(r); err != nil {
-			return err
+			if !force || r.Kind == manifest.VM {
+				return err
+			}
+			m.Warn(err.Error()) // on the disk, the manifest still lists it: if this destroy does not end, the next one deletes it twice
 		}
 	}
 	return nil
