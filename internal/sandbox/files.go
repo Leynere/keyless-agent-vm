@@ -35,7 +35,8 @@ mv -f -- "./.$1.part" "./$1"`
 
 	// transcripts writes the regular files of the folders given. tar says 1 for a file that grew meanwhile. A folder that
 	// is a link is not the agent's own: its files would be missed without a word. So would those of a folder that only looks
-	// absent, since the one above it is closed to the agent's user.
+	// absent, since the one above it is closed to the agent's user. A file that has two names (a hard link) is sent under
+	// both, as a regular file: a link would refuse the whole archive.
 	transcripts = `cd "$HOME" || exit 2
 list=$(mktemp) || exit 2
 trap 'rm -f "$list"' EXIT
@@ -45,7 +46,7 @@ for p in "$@"; do
   while [ ! -e "$p" ]; do p=$(dirname -- "$p"); done
   if [ -d "$p" ] && [ ! -x "$p" ]; then exit 4; fi
 done
-tar -cf - --null --no-recursion -T "$list"
+tar -cf - --hard-dereference --null --no-recursion -T "$list"
 [ $? -le 1 ]`
 
 	// unpushed gives a line for each clone of ~/work that holds something its remote does not. A commit is safe if a remote

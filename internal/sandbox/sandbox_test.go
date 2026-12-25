@@ -1230,7 +1230,7 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 		t.Setenv("PATH", path)
 	}
 
-	in(`mkdir -p "$HOME/.claude/projects/p"; cd "$HOME/.claude/projects/p"; echo a > a.jsonl; echo b > -b.jsonl; ln -s /etc/passwd link; ln -s /etc dir`)
+	in(`mkdir -p "$HOME/.claude/projects/p"; cd "$HOME/.claude/projects/p"; echo a > a.jsonl; echo b > -b.jsonl; ln a.jsonl same.jsonl; ln -s /etc/passwd link; ln -s /etc dir`)
 	f, err := manifest.Look(l.Dir, "dev")
 	if err != nil {
 		t.Fatal(err)
@@ -1238,7 +1238,7 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 	if _, err := l.collect(ctx, f); err != nil {
 		t.Fatal(err)
 	}
-	if files := l.quarantine(t); len(files) != 2 {
+	if files := l.quarantine(t); len(files) != 3 { // both names of the file that has two
 		t.Errorf("collected: %v", files)
 	}
 	in(`mv "$HOME/.claude/projects" "$HOME/elsewhere"; ln -s "$HOME/elsewhere" "$HOME/.claude/projects"`)
