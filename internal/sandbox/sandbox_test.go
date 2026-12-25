@@ -1024,11 +1024,24 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 		check("./broken: cannot be read by git") // the search goes on
 		in(`mv "$HOME/work/broken" "$HOME/broken"`)
 		// One that opens the folder for as long as its command runs.
-		sudo(`shift; chmod 700 "$HOME/work/data"; "$@"; s=$?; chmod 000 "$HOME/work/data"; exit $s`)
+		sudo(`shift; chmod 700 "$2"; "$@"; s=$?; chmod 000 "$2"; exit $s`)
 		check("")
 		in(`chmod 700 "$HOME/work/data"; git init -q "$HOME/work/data/base/clone"; chmod 000 "$HOME/work/data"`)
 		check("./data: cannot be read")
-		in(`chmod 700 "$HOME/work/data"; rm -rf "$HOME/work/data"; mv "$HOME/broken" "$HOME/work/broken"`)
+		in(`chmod 700 "$HOME/work/data"; rm -rf "$HOME/work/data"`)
+		// In a clone, where git status does not say what it could not read: a new file, a tracked one, and ignored folders.
+		const closed = "./again/data: cannot be read, and may hold changes not committed"
+		in(by + `mkdir data; echo a > data/f; chmod 000 data`)
+		check(closed)
+		in(`cd "$HOME/work/again"; echo /data/ > .git/info/exclude`)
+		check("")
+		in(`cd "$HOME/work/again"; chmod 700 data; git add -f data; git commit -q -m data; git push -q origin HEAD:refs/heads/closed 2>/dev/null; git fetch -q; echo b > data/f; chmod 000 data`)
+		check(closed)
+		in(`cd "$HOME/work/again"; : > .git/info/exclude`)
+		check(closed)
+		in(`cd "$HOME/work/again"; chmod 700 data; git checkout -q data; mkdir -p out/data; echo a > out/data/f; echo /out/ > .git/info/exclude; chmod 000 out/data`)
+		check("")
+		in(`chmod 700 "$HOME/work/again/out/data"; rm -rf "$HOME/work/again"; mv "$HOME/broken" "$HOME/work/broken"`)
 		t.Setenv("PATH", path)
 	}
 

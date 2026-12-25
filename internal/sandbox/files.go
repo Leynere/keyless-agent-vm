@@ -49,7 +49,8 @@ tar -cf - --null --no-recursion -T "$list"
 	// here: a pull request changed since, or the old commit of a shallow clone. Any other counts, whoever made it and however.
 	// A bare repository is looked at too, unless it is a file of the clone around it, such as a test's. A folder closed to
 	// the agent's user, such as the data of a database in a container, is searched for clones with sudo, and named if it holds
-	// one or if sudo cannot tell.
+	// one or if sudo cannot tell. In a clone, it is also named unless git ignores it: git status exits well without a word of
+	// what it could not read there. git check-ignore never takes a folder that holds a tracked file for an ignored one.
 	//
 	// git status hides the changes of a file flagged skip-worktree or assume-unchanged. Such files are compared through an
 	// index of their own, without the flags. One that is not there is no work: a sparse checkout leaves most of them out.
@@ -66,7 +67,10 @@ cd "$HOME/work" || exit 2
 find . \( -type d \( ! -readable -o ! -executable \) -prune -o -name .git -prune -o -type f -name HEAD \) -exec sh -c '
 if [ -d "$1" ] && ! { [ -r "$1" ] && [ -x "$1" ]; }; then
   s=$(sudo -n find "$1" \( -name .git -o -type f -name HEAD \) -print -quit 2>/dev/null) && [ -z "$s" ] ||
-    printf "%s: cannot be read, and may hold a clone\n" "$1"
+    { printf "%s: cannot be read, and may hold a clone\n" "$1"; exit; }
+  d=${1%/*}
+  [ "$(git -C "$d" rev-parse --is-inside-work-tree 2>/dev/null)" != true ] || git -C "$d" check-ignore -q -- "./${1##*/}" 2>/dev/null ||
+    printf "%s: cannot be read, and may hold changes not committed\n" "$1"
   exit 0
 fi
 g() { git -C "$d" "$@" 2>/dev/null; }
