@@ -295,51 +295,78 @@ func (m *Manager) destroy(ctx context.Context, f *manifest.Manifest, force bool)
 	return nil
 }
 
-// leave checks that no work is lost with the VM, collects the transcripts, and leaves the VM stopped: nothing happens in it
-// between what was looked at and its end. If destroy ends there, and somebody starts then stops the VM without the CLI, the
-// next destroy does not see it. A VM that was stopped is stopped again when it fails.
+// leave checks that no work is lost with the VM, collects the transcripts, and leaves the VM stopped. The agents write until
+// they are stopped, so what counts is what is seen once the VM was stopped and started again without them. A first look, while
+// they work, refuses without disturbing them. With force, one look is enough: what is written after it is lost.
+//
+// If destroy ends there, and somebody starts then stops the VM without the CLI, the next destroy does not see it. Nor does it
+// see what a program that starts with the VM writes during the last look. A VM that was stopped is stopped again when it fails.
 func (m *Manager) leave(ctx context.Context, f *manifest.Manifest, force bool) (err error) {
 	states, err := m.Runtime.States(ctx)
 	if err != nil {
 		return err
 	}
+	first, working := "", states[f.VM()] == runtime.Running
 	switch states[f.VM()] {
 	case runtime.Running:
 		if err := clearMark(f, &f.Collected); err != nil { // it ran since: what was looked at is no more what it holds
 			return err
 		}
+		if first, err = m.look(ctx, f, force); err != nil {
+			return err
+		}
+		if force {
+			return m.halt(ctx, f.VM())
+		}
+		defer func() {
+			if err != nil {
+				err = fmt.Errorf("%w\nIts agents are stopped, or may be: start %s to keep it", err, f.Name)
+			}
+		}()
 	case runtime.Stopped:
 		if f.Collected {
 			return nil
 		}
-		if err := m.wake(ctx, f); err != nil {
-			return err
-		}
-		defer func() {
-			if err != nil { // also when the command was interrupted
-				err = errors.Join(err, clearMark(f, &f.Checked), m.halt(context.WithoutCancel(ctx), f.VM()))
-			}
-		}()
 	default:
 		if f.Collected {
 			return nil
 		}
 		return errors.New("the VM is gone, and its transcripts with it")
 	}
-	if !force {
-		if err := m.unpushed(ctx, f.VM()); err != nil {
+	defer func() {
+		if err != nil { // also when the command was interrupted
+			err = errors.Join(err, clearMark(f, &f.Checked), m.halt(context.WithoutCancel(ctx), f.VM()))
+		}
+	}()
+	if working {
+		if err := m.halt(ctx, f.VM()); err != nil {
 			return err
 		}
 	}
-	if err := m.collect(ctx, f); err != nil {
-		return fmt.Errorf("the transcripts were not collected: %w", err)
+	if err := m.wake(ctx, f); err != nil {
+		return err
 	}
-	if !force { // the agents may have worked meanwhile
-		if err := m.unpushed(ctx, f.VM()); err != nil {
-			return err
-		}
+	if _, err := m.look(ctx, f, force); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(first); err != nil { // the last look collected the same, and what came after
+		m.Warn(err.Error())
 	}
 	return m.halt(ctx, f.VM())
+}
+
+// look refuses a VM that holds unpushed work, unless forced, then collects its transcripts and gives their folder.
+func (m *Manager) look(ctx context.Context, f *manifest.Manifest, force bool) (string, error) {
+	if !force {
+		if err := m.unpushed(ctx, f.VM()); err != nil {
+			return "", err
+		}
+	}
+	to, err := m.collect(ctx, f)
+	if err != nil {
+		return "", fmt.Errorf("the transcripts were not collected: %w", err)
+	}
+	return to, nil
 }
 
 func (m *Manager) wake(ctx context.Context, f *manifest.Manifest) error {
@@ -356,19 +383,18 @@ func (m *Manager) recipients() ([]age.Recipient, error) {
 	return to, nil
 }
 
-func (m *Manager) collect(ctx context.Context, f *manifest.Manifest) error {
+func (m *Manager) collect(ctx context.Context, f *manifest.Manifest) (string, error) {
 	if len(m.Transcripts) == 0 {
-		return nil
+		return "", nil
 	}
 	to, err := m.recipients()
 	if err != nil {
-		return err
+		return "", err
 	}
 	ctx, end := context.WithTimeout(ctx, m.Patience.Collect)
 	defer end()
 	seal := func(w io.Writer) (io.WriteCloser, error) { return age.Encrypt(w, to...) }
-	_, err = m.pull(ctx, f, "transcripts", seal, append([]string{"sh", "-c", transcripts, "sh"}, m.Transcripts...))
-	return err
+	return m.pull(ctx, f, "transcripts", seal, append([]string{"sh", "-c", transcripts, "sh"}, m.Transcripts...))
 }
 
 // Rebuild deletes a sandbox and makes it again from its config, which is checked first.

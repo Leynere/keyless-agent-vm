@@ -38,7 +38,9 @@ type fake struct {
 	hangs   bool   // commands never end by themselves
 	hanging string // the call that never ends by itself
 	boots   bool   // a create or a start that hangs has the VM run first
+	said    string // what the look at the work answers, rather than the script
 	onRun   func(script string)
+	onStop  func()
 	onAudit func()
 }
 
@@ -100,6 +102,9 @@ func (f *fake) Stop(ctx context.Context, vm string) error {
 		return errors.New("no such VM")
 	}
 	f.vms[vm] = runtime.Stopped
+	if f.onStop != nil {
+		f.onStop()
+	}
 	return nil
 }
 
@@ -151,6 +156,10 @@ func (f *fake) Run(ctx context.Context, vm string, in io.Reader, out io.Writer, 
 		f.onRun(command[2])
 	}
 	script, args := command[2], command[min(4, len(command)):]
+	if f.said != "" && script == unpushed {
+		_, err := io.WriteString(out, f.said)
+		return err
+	}
 	if f.archive != nil && (script == send || script == transcripts) {
 		_, err := out.Write(f.archive)
 		return errors.Join(err, f.failed)
@@ -801,6 +810,55 @@ func TestRefusedDestroyStopsAgain(t *testing.T) {
 }
 
 // A forced destroy that could not collect, then could not delete the VM, leaves it stopped, shown and unused.
+// The agents write until they are stopped: destroy looks again once they are.
+func TestLastLook(t *testing.T) {
+	for name, late := range map[string]func(*lab){
+		"work":        func(l *lab) { l.said = "./new: changes not committed" },
+		"transcripts": func(l *lab) { l.archive = pack(t, "a", tar.TypeSymlink) },
+		"self-test":   func(l *lab) { l.fail = "audit" },
+		"start":       func(l *lab) { l.fail = "start" },
+	} {
+		l, ctx := newLab(t), t.Context()
+		if err := l.Manager.Create(ctx, "dev"); err != nil {
+			t.Fatal(err)
+		}
+		vm := filepath.Base(l.home(t))
+		write(t, filepath.Join(l.home(t), ".claude/projects/x/a.jsonl"), "hello")
+		l.onStop = func() { late(l); l.onStop = nil }
+		if err := l.Destroy(ctx, "dev", false); err == nil || !strings.Contains(err.Error(), "start dev to keep it") || l.vms[vm] != runtime.Stopped {
+			t.Errorf("%s: %v, %v", name, err, l.vms)
+		}
+		if f, err := manifest.Look(l.Dir, "dev"); err != nil || f.Checked || f.Collected || f.Destroying {
+			t.Errorf("%s: the marks of a destroy that is refused: %+v, %v", name, f, err)
+		}
+		if got := l.quarantine(t); len(got) != 1 {
+			t.Errorf("%s: the first look's transcripts are lost: %v", name, got)
+		}
+		l.said, l.archive, l.fail, l.calls = "", nil, "", nil
+		if err := errors.Join(l.Manager.Start(ctx, "dev"), l.Manager.Terminal(ctx, "dev"), l.Destroy(ctx, "dev", false)); err != nil || len(l.vms) != 0 {
+			t.Errorf("%s: %v, %v", name, err, l.vms)
+		}
+		if got := l.quarantine(t); len(got) != 2 {
+			t.Errorf("%s: the same transcripts are kept twice: %v", name, got)
+		}
+	}
+	// With force, one look: a hostile VM is not started again.
+	l, ctx := newLab(t), t.Context()
+	l.said = "./new: changes not committed"
+	if err := errors.Join(l.Manager.Create(ctx, "dev"), l.Destroy(ctx, "dev", true)); err != nil || slices.Contains(l.calls, "start") || len(l.warned) != 0 {
+		t.Errorf("%v, %v, %v", err, l.calls, l.warned)
+	}
+	// One that does not stop.
+	l = newLab(t)
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	l.fail = "stop"
+	if err := l.Destroy(ctx, "dev", false); err == nil || slices.Contains(l.calls, "start") || len(l.vms) != 1 {
+		t.Errorf("%v, %v", err, l.calls)
+	}
+}
+
 func TestForcedHalfWay(t *testing.T) {
 	l, ctx := newLab(t), t.Context()
 	if err := l.Manager.Create(ctx, "dev"); err != nil {
@@ -1177,26 +1235,26 @@ cd "$HOME/other"; git commit -q --allow-empty -m next2; git push -q origin HEAD:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.collect(ctx, f); err != nil {
+	if _, err := l.collect(ctx, f); err != nil {
 		t.Fatal(err)
 	}
 	if files := l.quarantine(t); len(files) != 2 {
 		t.Errorf("collected: %v", files)
 	}
 	in(`mv "$HOME/.claude/projects" "$HOME/elsewhere"; ln -s "$HOME/elsewhere" "$HOME/.claude/projects"`)
-	if err := l.collect(ctx, f); err == nil {
+	if _, err := l.collect(ctx, f); err == nil {
 		t.Error("transcripts behind a link are missed without a word")
 	}
 	in(`rm "$HOME/.claude/projects"; mv "$HOME/elsewhere" "$HOME/.claude/projects"`)
 	if os.Geteuid() != 0 {
 		in(`chmod 000 "$HOME/.claude"`)
-		if err := l.collect(ctx, f); err == nil {
+		if _, err := l.collect(ctx, f); err == nil {
 			t.Error("transcripts in a closed folder are missed without a word")
 		}
 		in(`chmod 700 "$HOME/.claude"`)
 	}
 	in(`mv "$HOME/.claude" "$HOME/elsewhere"`)
-	if err := l.collect(ctx, f); err != nil {
+	if _, err := l.collect(ctx, f); err != nil {
 		t.Errorf("an agent that never ran has no transcripts: %v", err)
 	}
 	in(`mv "$HOME/elsewhere" "$HOME/.claude"; mkdir -p "$HOME/inbox/folder"`)
