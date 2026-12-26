@@ -98,11 +98,11 @@ func (g *Gate) Start(ctx context.Context, vm string, c *config.Sandbox) error {
 	if err := g.Stop(ctx, vm); err != nil {
 		return err
 	}
+	v, err := vault.Open(g.Dir, vm)
+	if err != nil { // before anything is made for a sandbox that is gone
+		return err
+	}
 	if c != nil {
-		v, err := vault.Open(g.Dir, vm)
-		if err != nil {
-			return err
-		}
 		b, err := json.Marshal(ordersOf(c))
 		if err != nil {
 			return err
@@ -116,10 +116,14 @@ func (g *Gate) Start(ctx context.Context, vm string, c *config.Sandbox) error {
 		return err
 	}
 	defer r.Close() //nolint:errcheck // only read
+	crash, err := openCrash(filepath.Join(g.Dir, vm+crashSuffix))
+	if err != nil {
+		return errors.Join(err, w.Close())
+	}
 	p := g.Command(vm)
-	p.Stdout, p.SysProcAttr = w, detached()
+	p.Stdout, p.Stderr, p.SysProcAttr = w, crash, detached()
 	err = p.Start()
-	_ = w.Close() // the process has its own
+	_, _ = w.Close(), crash.Close() // the process has its own
 	if err != nil {
 		return err
 	}
@@ -142,6 +146,18 @@ func (g *Gate) Start(ctx context.Context, vm string, c *config.Sandbox) error {
 	_ = p.Process.Kill() // it ended by itself, or must
 	_ = p.Wait()
 	return err
+}
+
+const maxCrash = 1 << 20 // bytes that a new start still adds to
+
+// openCrash opens the file of a proxy's crashes, which keeps those before: they are looked for once it was started again.
+func openCrash(path string) (*os.File, error) {
+	if info, err := os.Stat(path); err == nil && info.Size() > maxCrash {
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	}
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600) //nolint:gosec // the vault has checked the name
 }
 
 // Stop stops the proxy of a VM, and returns once it answers no more. One that does not run is no error.
@@ -205,7 +221,7 @@ func (g *Gate) Logout(ctx context.Context, vm string, client *http.Client) error
 	return l.Logout(ctx)
 }
 
-// Logs gives the files of a proxy's log, the older first.
+// Logs gives the files of a proxy's log, the older first, then the one of its crashes if it had any.
 func (g *Gate) Logs(vm string) []string {
 	var all []string
 	for _, end := range []string{logSuffix + ".1", logSuffix} {
@@ -213,6 +229,10 @@ func (g *Gate) Logs(vm string) []string {
 		if _, err := os.Lstat(path); err == nil {
 			all = append(all, path)
 		}
+	}
+	crash := filepath.Join(g.Dir, vm+crashSuffix)
+	if info, err := os.Lstat(crash); err == nil && info.Size() > 0 {
+		all = append(all, crash)
 	}
 	return all
 }

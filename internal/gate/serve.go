@@ -216,7 +216,11 @@ func (s *Server) Serve(ctx context.Context, ready func() error) error {
 	if ctx.Err() != nil {
 		err = nil
 	}
-	log.Info("ended")
+	if err != nil { // whoever started it has stopped listening
+		log.Error("ended", "why", err.Error())
+	} else {
+		log.Info("ended")
+	}
 	return errors.Join(err, finish(ctx, p, agent, h))
 }
 
@@ -249,6 +253,7 @@ func settings(c orders, list *values.List, side *side, all map[string]*proxy.Rul
 
 const (
 	logSuffix    = ".log"
+	crashSuffix  = ".crash" // what Go writes when the process dies of a bug
 	stateSuffix  = ".state"
 	socketSuffix = ".sock"
 )

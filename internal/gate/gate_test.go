@@ -70,6 +70,9 @@ func TestMain(m *testing.M) {
 			return []netip.Addr{home}, nil
 		}}
 		return s.Serve(context.Background(), func() error {
+			if os.Getenv("KAV_CRASH") != "" {
+				time.AfterFunc(50*time.Millisecond, func() { panic("a bug of the tests") })
+			}
 			_, err := fmt.Println(Ready)
 			return errors.Join(err, os.Stdout.Close())
 		})
@@ -206,6 +209,9 @@ func TestLife(t *testing.T) {
 	}
 	must(g.Delete(ctx, vm))
 	must(g.Delete(ctx, vm))
+	if err := g.Start(ctx, vm, nil); !errors.Is(err, vault.ErrNone) {
+		t.Errorf("started once deleted: %v", err)
+	}
 	if left, _ := os.ReadDir(g.Dir); len(left) > 0 {
 		t.Errorf("left: %v", left)
 	}
@@ -272,6 +278,38 @@ func TestStartSaysWhy(t *testing.T) {
 	}
 	if err := errors.Join(l.Close(), g.Start(ctx, vm, dev)); err != nil {
 		t.Error(err)
+	}
+}
+
+// A proxy that dies of a bug, once nobody listens to it anymore, leaves why.
+func TestCrash(t *testing.T) {
+	g, ctx := made(t), t.Context()
+	t.Setenv("KAV_CRASH", "1")
+	if err := g.Start(ctx, vm, dev); err != nil {
+		t.Fatal(err)
+	}
+	says := func() bool {
+		all := g.Logs(vm)
+		b, err := os.ReadFile(all[len(all)-1])
+		return err == nil && strings.Contains(string(b), "a bug of the tests")
+	}
+	until(t, "the trace", says)
+	until(t, "its end", func() bool { return errors.Is(g.Up(ctx, vm), errAbsent) })
+	t.Setenv("KAV_CRASH", "")
+	if err := errors.Join(g.Start(ctx, vm, dev), g.Up(ctx, vm)); err != nil || !says() {
+		t.Error("the trace is gone with the next start, or it does not start:", err)
+	}
+	path := filepath.Join(t.TempDir(), "a")
+	if err := os.WriteFile(path, make([]byte, maxCrash+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := openCrash(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close() //nolint:errcheck // a test's
+	if info, err := f.Stat(); err != nil || info.Size() != 0 {
+		t.Error("it grows for good:", err)
 	}
 }
 
@@ -626,6 +664,9 @@ func TestServeEnds(t *testing.T) {
 		g, gone := made(t), errors.New("gone")
 		if err := end(t, serving(t, g, &Server{Public: found}, func() error { return gone })); !errors.Is(err, gone) {
 			t.Error(err)
+		}
+		if b, err := os.ReadFile(g.Logs(vm)[0]); err != nil || !strings.Contains(string(b), `"msg":"ended","why":"the command that started this proxy is gone`) {
+			t.Errorf("its log does not say why: %s (%v)", b, err)
 		}
 	})
 	t.Run("destroyed before a stop could find it", func(t *testing.T) {
