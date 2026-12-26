@@ -1,0 +1,475 @@
+package claudecode
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"mime"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Leynere/keyless-agent-vm/internal/proxy"
+)
+
+// Rules gives the proxy its rules for Anthropic's hosts, and for those of Claude Code's telemetry.
+func (l *Login) Rules() map[string]*proxy.Rule {
+	all := map[string]*proxy.Rule{
+		apiHost:   {Admit: l.admitAPI, Body: l.judgeAPI, Answer: l.answerAPI, Refusal: refusal, Unchecked: true, LogPath: true},
+		tokenHost: {Admit: l.admitToken, Body: l.judgeToken, Answer: l.answerToken, Ended: ended, Refusal: refusal, LogPath: true},
+	}
+	for host, why := range closed {
+		all[host] = &proxy.Rule{Admit: func(*http.Request) error { return errors.New(why) }, Refusal: refusal}
+	}
+	return all
+}
+
+// refusal is an error in Anthropic's form. Never 401: Claude Code would renew its login, and so again at each refusal.
+func refusal(_ *http.Request, _ []byte, why string) (int, string, []byte) {
+	b, err := json.Marshal(map[string]any{"type": "error", "error": map[string]string{"type": "permission_error", "message": why}}, json.Deterministic(true))
+	if err != nil {
+		return 0, "", nil
+	}
+	return http.StatusForbidden, "application/json", b
+}
+
+// doing is what a request was admitted for: its body and its answer are read as such.
+type doing struct {
+	*call         // on the API
+	token  string // on the sign-in's host: the path, for a call that carries or gives the login
+	signIn bool   // one that was opened
+	client string
+	cut    bool   // the answer of a renewal before this one was not seen
+	next   func() // lets the next sign-in or renewal go
+	end    func()
+}
+
+func ended(r *http.Request) {
+	d, err := doingOf(r)
+	if err != nil {
+		return
+	}
+	if d.next != nil {
+		d.next()
+	}
+	if d.end != nil {
+		d.end()
+	}
+}
+
+type doingKey struct{}
+
+func (d *doing) in(r *http.Request) {
+	*r = *r.WithContext(context.WithValue(r.Context(), doingKey{}, d))
+}
+
+func doingOf(r *http.Request) (*doing, error) {
+	if d, ok := r.Context().Value(doingKey{}).(*doing); ok {
+		return d, nil
+	}
+	return nil, errors.New("this request was not admitted")
+}
+
+// strip leaves the headers that Claude Code's requests need, and no login of any form.
+func strip(r *http.Request) {
+	proxy.KeepHeaders(r, passes)
+	for name, all := range r.Header {
+		if slices.ContainsFunc(all, secret.MatchString) {
+			r.Header.Del(name)
+		}
+	}
+}
+
+func hasBody(method string) bool {
+	return method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch
+}
+
+func (l *Login) admitAPI(r *http.Request) error {
+	path := r.URL.EscapedPath()
+	c, environmentID, sessionID := find(r.Method, path)
+	if c == nil {
+		return errors.New(about(path))
+	}
+	if !hasBody(r.Method) && r.ContentLength != 0 {
+		return errors.New("this call has no body")
+	}
+	asked, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	token, device := strings.TrimSpace(token), r.Header.Get("X-Trusted-Device-Token")
+	strip(r)
+	if c.answer != streams {
+		r.Header.Set("Accept-Encoding", "identity") // or its answer could not be read
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	switch {
+	case environmentID != "" && !slices.Contains(l.held.Environments, environmentID):
+		return errEnvironment
+	case sessionID != "" && !slices.Contains(l.held.Sessions, bare(sessionID)):
+		return errSession
+	case r.URL.Path == devices && l.held.Device.Real != "":
+		return errors.New("this sandbox has its trusted device already")
+	}
+	query, err := url.QueryUnescape(r.URL.RawQuery)
+	if err != nil {
+		return errors.New("the query of this call cannot be read")
+	}
+	rest := []string{query} // the path and the body are not the only places for an id
+	for _, all := range r.Header {
+		rest = append(rest, all...)
+	}
+	for _, one := range id.FindAllString(strings.Join(rest, "\n"), -1) {
+		if err := l.owns(one); err != nil {
+			return err
+		}
+	}
+	login := l.remote(token)
+	switch {
+	case c.secret != account:
+		if login == "" {
+			return errors.New("this call takes a secret of remote control that this sandbox was not given: start remote control again")
+		}
+	case login != "" && environmentID != "": // Claude Code sends the environment's key on some of these paths too
+	case asked == "":
+		login = "" // some calls are made without a login: none is added
+	case l.held.Access == "":
+		return errors.New("this sandbox has no Claude login: its owner has to sign it in")
+	default:
+		login = l.held.Access
+	}
+	if login != "" {
+		r.Header.Set("Authorization", "Bearer "+login)
+	}
+	if device != "" && device == l.held.Device.Given {
+		r.Header.Set("X-Trusted-Device-Token", l.held.Device.Real)
+	}
+	(&doing{call: c}).in(r)
+	return nil
+}
+
+var (
+	errEnvironment = errors.New("this environment is not one that Anthropic gave to this sandbox")
+	errSession     = errors.New("this session is not one that Anthropic gave to this sandbox")
+)
+
+func (l *Login) judgeAPI(r *http.Request, body []byte) (string, error) {
+	d, err := doingOf(r)
+	if err != nil {
+		return "", err
+	}
+	switch d.body {
+	case question:
+		return judgeQuestion(body)
+	case own, created, moved:
+		return "", l.judgeOwn(body, d.body)
+	}
+	return "", nil
+}
+
+// judgeQuestion refuses the one part of a question that would open another way out with the account's name on it: MCP servers
+// that Anthropic calls. It names the tools that Anthropic runs, for the log.
+func judgeQuestion(body []byte) (string, error) {
+	all, err := object(body)
+	if err != nil {
+		return "", err
+	}
+	for name, value := range all {
+		if strings.Contains(strings.ToLower(name), "mcp") && value.Kind() != 'n' && string(value) != "[]" {
+			return "", errors.New("a question names no MCP server for Anthropic to call: set it up in the sandbox instead")
+		}
+	}
+	var offered []struct {
+		Type string `json:"type"`
+	}
+	if v := all["tools"]; len(v) > 0 && json.Unmarshal(v, &offered) != nil {
+		return "", errors.New("the tools of this question cannot be read")
+	}
+	used := map[string]bool{}
+	for _, tool := range offered {
+		for _, name := range tools {
+			if strings.HasPrefix(tool.Type, name) {
+				used[name] = true
+			}
+		}
+	}
+	if len(used) == 0 {
+		return "", nil
+	}
+	return "Anthropic's tools: " + strings.Join(slices.Sorted(maps.Keys(used)), ", "), nil
+}
+
+// id finds an environment or a session in a text, by the look of Anthropic's: a branch can be named env_setup.
+var id = regexp.MustCompile(`\b(env|cse|session)_[0-9][0-9A-Za-z]{15,}`)
+
+// owns refuses an environment or a session that Anthropic did not give to this sandbox. It is called with the lock.
+func (l *Login) owns(one string) error {
+	switch kind, _, _ := strings.Cut(one, "_"); {
+	case kind == "cse" || kind == "session":
+		if !slices.Contains(l.held.Sessions, bare(one)) {
+			return errSession
+		}
+	case !slices.Contains(l.held.Environments, one):
+		return errEnvironment
+	}
+	return nil
+}
+
+// judgeOwn refuses a body that names an environment or a session of another sandbox, or of mine.
+func (l *Login) judgeOwn(body []byte, as bodyOf) error {
+	if len(body) == 0 && as != created {
+		return nil
+	}
+	if _, err := object(body); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	mine := false
+	check := func(one string) error {
+		mine = mine || slices.Contains(l.held.Environments, one)
+		return l.owns(one)
+	}
+	err := each(body, func(name, value string) error {
+		field := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(name))
+		switch {
+		case value == "":
+			return nil
+		case strings.HasPrefix(field, "environmentid"):
+			return check(value)
+		case strings.HasPrefix(field, "sessionid") && as == moved && !slices.Contains(l.held.Sessions, bare(value)):
+			return errSession
+		case strings.HasPrefix(field, "sessionid") && given.MatchString(value):
+			return check(value)
+		}
+		for _, one := range id.FindAllString(value, -1) {
+			if err := check(one); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == nil && as == created && !mine {
+		return errors.New("a session is created only in this sandbox's own environment: a cloud session is not for a sandbox")
+	}
+	return err
+}
+
+const (
+	helloPath  = "/v1/oauth/hello"
+	tokenPath  = "/v1/oauth/token"        //nolint:gosec // a path, not a login
+	revokePath = "/v1/oauth/token/revoke" //nolint:gosec // the same
+)
+
+func (l *Login) admitToken(r *http.Request) error {
+	path, d := r.URL.EscapedPath(), &doing{}
+	strip(r)
+	switch {
+	case r.Method == http.MethodPost && (path == tokenPath || path == revokePath) && r.URL.RawQuery == "":
+		r.Header.Set("Accept-Encoding", "identity")
+		d.token = path
+		if path == tokenPath { // before its body: nothing that other requests need is held by one that waits
+			next, err := l.alone(r.Context())
+			if err != nil {
+				return err
+			}
+			d.next = next
+		}
+	case path != helloPath && strings.Contains(strings.ToLower(r.URL.Path), "oauth"):
+		return errors.New("only Claude Code's sign-in, its renewal and its logout pass there")
+	default: // the check that Claude Code makes at its first start, and the documentation: read, without a login
+		if err := proxy.AdmitRead(r); err != nil {
+			return err
+		}
+	}
+	d.in(r)
+	return nil
+}
+
+// alone waits for the sign-in or the renewal on its way, and gives what lets the next one go.
+func (l *Login) alone(ctx context.Context) (next func(), err error) {
+	select {
+	case l.turn <- struct{}{}:
+		return sync.OnceFunc(func() { <-l.turn }), nil
+	case <-ctx.Done():
+		return nil, errors.New("another sign-in or renewal of the Claude login is on its way")
+	}
+}
+
+var errUnknown = errors.New("this login is not the one that this sandbox was given: its owner has to sign it in again")
+
+// judgeToken puts the real login in a renewal or a logout that names a placeholder of it, and lets a sign-in through while one
+// is open.
+func (l *Login) judgeToken(r *http.Request, body []byte) (string, error) {
+	d, err := doingOf(r)
+	if err != nil {
+		return "", err
+	}
+	all, err := object(body)
+	if err != nil {
+		return "", err
+	}
+	if kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || kind != "application/json" {
+		return "", errors.New("a sign-in, a renewal and a logout are JSON here") // Anthropic could read another one in it
+	}
+	if d.token == tokenPath {
+		// It goes to its end, and its answer is kept, whether the sandbox waits for it or not: Anthropic gives a login once, and
+		// the one before no longer works.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Minute)
+		*r = *r.WithContext(ctx)
+		d.end = cancel
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	d.client = text(all["client_id"])
+	field, login, asks := "refresh_token", "", "a renewal"
+	if d.token == revokePath {
+		field, asks = "token", "a logout"
+	} else {
+		switch text(all["grant_type"]) {
+		case "authorization_code":
+			if !l.open {
+				return "a sign-in", errors.New("no sign-in is open: the sandbox's owner opens one, and signs in")
+			}
+			d.signIn = true
+			return "a sign-in", nil
+		case "refresh_token":
+		default:
+			return "", errors.New("only a sign-in with a code and a renewal pass there")
+		}
+	}
+	token := text(all[field])
+	switch {
+	case slices.Contains(l.held.RefreshGiven, token):
+		login = l.held.Refresh
+	case d.token == revokePath && slices.Contains(l.held.AccessGiven, token):
+		login = l.held.Access
+	}
+	if login == "" {
+		return asks, errUnknown
+	}
+	if all[field], err = json.Marshal(login); err != nil {
+		return asks, errUnknown
+	}
+	changed, err := json.Marshal(all, json.Deterministic(true))
+	if err != nil {
+		return asks, errUnknown
+	}
+	if d.token == tokenPath {
+		d.cut, l.held.Cut = l.held.Cut, true
+		if err := l.save(); err != nil { // nor would its answer be
+			l.held.Cut = d.cut
+			return asks, err
+		}
+	}
+	r.Header.Del("Content-Encoding") // it was decompressed
+	r.Header.Set("Content-Length", strconv.Itoa(len(changed)))
+	r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(changed)), int64(len(changed))
+	return asks, nil
+}
+
+const maxAnswer = 4 << 20 // bytes of an answer that is read whole
+
+// whole reads an answer whose content the sandbox may only get once it was looked at.
+func whole(a *http.Response) ([]byte, error) {
+	if code := a.Header.Get("Content-Encoding"); code != "" && !strings.EqualFold(code, "identity") {
+		return nil, errors.New("this answer of Anthropic's is compressed, so it cannot be read before the sandbox gets it")
+	}
+	b, err := io.ReadAll(io.LimitReader(a.Body, maxAnswer+1))
+	_ = a.Body.Close()
+	switch {
+	case err != nil:
+		return nil, errors.New("this answer of Anthropic's was cut")
+	case len(b) > maxAnswer:
+		return nil, fmt.Errorf("this answer of Anthropic's is over %d MB, so it cannot be read before the sandbox gets it", maxAnswer>>20)
+	}
+	return b, nil
+}
+
+func replace(a *http.Response, before, after []byte) {
+	a.Body = io.NopCloser(bytes.NewReader(after))
+	if !bytes.Equal(before, after) {
+		a.ContentLength, a.TransferEncoding = int64(len(after)), nil
+		a.Header.Set("Content-Length", strconv.Itoa(len(after)))
+	}
+}
+
+func worked(a *http.Response) bool { return a.StatusCode >= 200 && a.StatusCode < 300 }
+
+func isJSON(a *http.Response) bool {
+	kind, _, err := mime.ParseMediaType(a.Header.Get("Content-Type"))
+	return err != nil || strings.HasSuffix(kind, "json")
+}
+
+func (l *Login) answerAPI(a *http.Response) error {
+	l.cleanHeaders(a.Header)
+	d, err := doingOf(a.Request)
+	if err != nil {
+		return err
+	}
+	if d.answer == streams {
+		return nil
+	}
+	body, err := whole(a)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := body
+	switch {
+	case len(bytes.TrimSpace(body)) == 0:
+	case d.answer == gives && worked(a):
+		if out, err = l.keepRemote(body, d.call, a.Request.URL.Path); err != nil {
+			return err
+		}
+	default:
+		if worked(a) && isJSON(a) && each(body, func(string, string) error { return nil }) != nil {
+			return errors.New("this answer of Anthropic's cannot be read")
+		}
+		if err := l.clean(body, d.answer == gives); err != nil {
+			return err
+		}
+	}
+	replace(a, body, out)
+	return nil
+}
+
+func (l *Login) answerToken(a *http.Response) error {
+	l.cleanHeaders(a.Header)
+	d, err := doingOf(a.Request)
+	if err != nil || d.token == "" {
+		return err
+	}
+	if d.next != nil {
+		defer d.next() // the sandbox can take its time to read the answer
+	}
+	body, err := whole(a)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := body
+	if d.token == tokenPath && worked(a) {
+		if out, err = l.keepLogin(body, d); err != nil {
+			return err
+		}
+	} else if err := l.clean(body, true); err != nil {
+		return err
+	}
+	if d.token == tokenPath && !d.signIn && !d.cut && a.StatusCode >= 400 && a.StatusCode < 500 { // refused: nothing was given
+		l.held.Cut = false
+		_ = l.save() // or the logout says that it does not know
+	}
+	replace(a, body, out)
+	return nil
+}

@@ -121,13 +121,15 @@ func New(c Config) (*Proxy, error) {
 				context.AfterFunc(r.Request.Context(), func() { _ = body.Close() })
 			}
 			if rule := p.Rules[r.Request.URL.Hostname()]; rule != nil && rule.Answer != nil {
-				return rule.Answer(r)
+				if err := rule.Answer(r); err != nil {
+					return refusal{err}
+				}
 			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			w.(*counter).cause = err
-			if r.Context().Err() != nil { // the same words as for a value: a request that a stop overtakes tells nothing
+			if w.(*counter).ctx.Err() != nil { // the same words as for a value: a request that a stop overtakes tells nothing
 				refuse(w, r, http.StatusForbidden, errStopped)
 				return
 			}
@@ -471,6 +473,9 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, scheme, host strin
 		r.URL.Path = "/" // http://example.com is http://example.com/
 	}
 	urls := fullURLs(r, host, port)
+	if rule != nil && rule.Ended != nil {
+		defer rule.Ended(r)
+	}
 	give, asks, err := p.admit(answer, r, rule, host, port)
 	defer give()
 	var found *values.Found
@@ -573,7 +578,7 @@ func (p *Proxy) admit(w http.ResponseWriter, r *http.Request, rule *Rule, host s
 	}
 	r.Header.Del("Expect") // Go's server has answered it
 	encoding := strings.Join(r.Header["Content-Encoding"], ",")
-	if err := rule.Admit(r); err != nil || rule.Unchecked {
+	if err := rule.Admit(r); err != nil || rule.Unchecked && rule.Body == nil {
 		return none, "", err
 	}
 	if r.ContentLength == 0 {
@@ -635,7 +640,7 @@ const (
 	unpacked = 10
 )
 
-// holdBody reads a body whole and checks it.
+// holdBody reads a body whole and checks it: against the forbidden values, unless the rule is Unchecked, then by the rule.
 func (p *Proxy) holdBody(w http.ResponseWriter, r *http.Request, rule *Rule, encoding string, exempt []string) (_ func(), asks string, _ error) {
 	large := errors.New("the body is too large to be checked, or was cut")
 	size := r.ContentLength
@@ -669,7 +674,7 @@ func (p *Proxy) holdBody(w http.ResponseWriter, r *http.Request, rule *Rule, enc
 	size = int64(len(body))
 	r.Body, r.ContentLength, r.TransferEncoding = &heldBody{bytes.NewReader(body), body}, size, nil
 	var unpack Unpack
-	if rule.Parts != nil {
+	if rule.Parts != nil && !rule.Unchecked {
 		unpack = rule.Parts(r)
 	}
 	if unpack != nil {
@@ -686,6 +691,9 @@ func (p *Proxy) holdBody(w http.ResponseWriter, r *http.Request, rule *Rule, enc
 	}
 	defer done()
 	limit := min(p.MaxBody, maxWhole)
+	if rule.Unchecked {
+		limit = p.MaxBody // it is only read
+	}
 	switch {
 	case unpack != nil:
 		effort := p.Values.Effort(p.MaxBody) // for all the parts: each small one could take a second
@@ -702,6 +710,7 @@ func (p *Proxy) holdBody(w http.ResponseWriter, r *http.Request, rule *Rule, enc
 		})
 	case size > limit:
 		return give, "", large
+	case rule.Unchecked:
 	default:
 		err = p.Values.Body(encoding, body, limit, p.Unreadable, exempt...)
 	}
