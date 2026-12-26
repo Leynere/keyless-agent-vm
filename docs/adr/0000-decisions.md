@@ -8,7 +8,7 @@ The full text, with its reasons and dates, is the plan's [Decisions](../plan.md#
 | # | Decision | Settled by |
 |---|---|---|
 | D1 | A VM, never a container. Docker Sandboxes is the runtime, Multipass the fallback | [ADR 0001](0001-runtime.md) |
-| D2 | Agents sign in by hand at `create`, their login kept outside the VM. Claude Code runs under remote control, started by the CLI after its self-test, never at boot | F2 |
+| D2 | Agents sign in by hand at `create`, their login kept outside the VM. Claude Code runs under remote control, started by the CLI after its self-test, never at boot, with permission prompts off by default | [ADR 0002](0002-agents.md) |
 | D3 | Go: one binary for Windows, macOS and Linux | |
 | D4 | Public from the first commit, for my own use, shared as is | |
 | D5 | The name: `keyless-agent-vm` | |
@@ -20,5 +20,5 @@ The full text, with its reasons and dates, is the plan's [Decisions](../plan.md#
 | D11 | A Bitwarden account of its own for the credentials that make the identities, and nothing else | I1 |
 | D12 | Use at a company: postponed | |
 | D13 | The CLI, the proxy and their secrets under a separate standard account of my machine | |
-| D14 | An organization account for Claude for now, kept to Claude Code's own work by the proxy; a personal account otherwise | F2 |
+| D14 | An organization account for Claude for now, kept to Claude Code's own work by the proxy; a personal account once that ends | [ADR 0002](0002-agents.md) |
 | D15 | In the MVP: fork mode only, no GraphQL write but `createPullRequest`, headers on reads capped rather than listed | |
