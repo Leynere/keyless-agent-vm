@@ -16,7 +16,7 @@ The full text, with its reasons and dates, is the plan's [Decisions](../plan.md#
 | D7 | A sandbox is not tied to a project, lives long, is rebuilt in one command, and several run side by side | |
 | D8 | Restricted network by default: reads anywhere but my side, writes only where an identity or the config allows | [ADR 0001](0001-runtime.md) for the open mode, M3 |
 | D9 | No identity inside the VM: this project's proxy holds each one and adds it only for its own service | M3, M4 |
-| D10 | A GitHub bot account, working from its own fork | F3 |
+| D10 | A GitHub bot account, working from its own fork | [ADR 0003](0003-github-identity.md) |
 | D11 | A Bitwarden account of its own for the credentials that make the identities, and nothing else | I1 |
 | D12 | Use at a company: postponed | |
 | D13 | The CLI, the proxy and their secrets under a separate standard account of my machine | |

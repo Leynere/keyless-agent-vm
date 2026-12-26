@@ -4,8 +4,9 @@ What a sandbox protects, against what, and what it does not. It is written befor
 
 - **Seen in F1**: tried on Docker Sandboxes, with a test proxy, on 2026-12-22 and 2026-12-23 ([ADR 0001](docs/adr/0001-runtime.md)).
 - **Seen in F2**: the same, with Claude Code's login confined, from 2026-12-23 to 2026-12-26 ([ADR 0002](docs/adr/0002-agents.md)).
+- **Seen in F3**: the same, with the bot's GitHub token, on 2026-12-26 ([ADR 0003](docs/adr/0003-github-identity.md)).
 - **In place**: a setting, an account or a check that already works, on GitHub or on my machine.
-- **M1 to M8, F3 to F5, I1 to I3**: comes with that entry of the [plan](docs/plan.md).
+- **M1 to M8, F4, F5, I1 to I3**: comes with that entry of the [plan](docs/plan.md).
 
 The reasons behind each control are in the plan's [Design](docs/plan.md#design). This page is updated when a control is built, measured or found wanting.
 
@@ -70,15 +71,15 @@ An AI coding agent is root in a VM. It reads web pages, issues and repos, so **I
 
 | # | Threat | Control | State |
 |---|---|---|---|
-| C15 | A push to `main`, or a change to the rules or settings | The bot has no role on the repos it works on in the MVP (D15) | In place here; F3 |
+| C15 | A push to `main`, or a change to the rules or settings | The bot has no role on the repos it works on in the MVP (D15) | In place here; GitHub's refusal seen in F3, for `main` and the settings |
 | C16 | Another branch pushed to, moved or deleted | Pushes only under `bot/<name>-<id>/`, read by the proxy in what `git` sends | M4 |
-| C17 | My comments or descriptions edited, so that an agent obeys text I did not write | No role, so GitHub refuses it. Agents follow only what I wrote and nobody else edited | In place here ([AGENTS.md](AGENTS.md)); F3 |
+| C17 | My comments or descriptions edited, so that an agent obeys text I did not write | No role, so GitHub refuses it. Agents follow only what I wrote and nobody else edited | In place here ([AGENTS.md](AGENTS.md)); GitHub's refusal seen in F3 |
 | C18 | The bot approving or merging, or pushing after my approval | No role; my review required, dismissed by a push; merges and approvals refused by the proxy; my merge pinned to the commit I read | Rules in place; M4, M7 |
 | C19 | A tag or a release made or changed, a binary swapped | Tags mine only, releases immutable, the release job behind my approval, binaries attested and checked before they are installed | Tags and immutability in place; F5 |
 | C20 | A dependency, a build tool or a check changed so that the attested binary does harm, or a leak passes | A pull request that touches them fails until I add a label on its last commit. The release job pins its own Go and never runs the repo's tasks or tools. `govulncheck`, few dependencies | Label check with F4; F5 |
 | C21 | A rule of the proxy or of `cp` quietly weakened | Each refusal is a test that runs on every pull request, the code that reads hostile input is fuzzed, and I review | With each entry |
 | C22 | A required check faked | Checks pinned to GitHub Actions as their source; commit statuses refused by the proxy | Once F4's checks are required; M4 |
-| C23 | A repo's secrets read by a pushed workflow | No `workflow` scope; secrets only in environments that need my approval | No secret here; F3 |
+| C23 | A repo's secrets read by a pushed workflow | No `workflow` scope; secrets only in environments that need my approval | No secret here; the refused push seen in F3 |
 | C24 | The bot's account used beyond its work: repos, forks, gists, invitations, settings of its fork, comments elsewhere | Only the writes on the proxy's list pass; in GraphQL, `createPullRequest` alone, on an upstream | M4, M5 |
 | C25 | On a repo in fork mode, the bot starting a workflow | Its pull requests' workflows wait for my approval; no workflow here is started by a comment or a review | In place here |
 | C26 | An injection kept in a branch, coming back in another sandbox | Each sandbox pushes only to its own branches, `rebuild --purge` deletes them, and agents never continue another's | M4 |
