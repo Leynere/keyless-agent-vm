@@ -23,7 +23,7 @@ The Claude login is the most valuable secret of a sandbox. It is not limited to 
 | Sign-in | `claude auth login` in the VM prints a link. It is opened elsewhere and the code typed back, so no claude.ai session is left under the CLI's account |
 | Secrets in the VM | Placeholders only, in the files and process environments read as root after a session. Claude Code also keeps signed copies of the organization's settings, which name the account and give no access |
 | Renewal | Through the proxy, with no new sign-in, also after a reboot. The old access token is refused at once, so a call already on its way fails and is sent again |
-| Revocation | `claude auth logout` asks Anthropic to revoke the login, through the proxy; the login is refused afterwards (401) |
+| Revocation | `claude auth logout` asks Anthropic to revoke the login, through the proxy; the login is refused afterwards (401). The call must say which kind of token it revokes: without it, Anthropic answers 400 and the login stays valid |
 | Remote control | Started from outside in `tmux`, with nobody attached. It gives up after about 10 minutes without network. A script that starts it again brought it back 8 to 11 s after an 11-minute loss |
 | Telemetry | Left on in Claude Code, since remote control stops without it. The proxy passes the feature flags (`/api/eval/<client key>`, on Anthropic's own API host) and refuses the uploads, Anthropic's and Datadog's, with no visible effect |
 | Refused at the proxy, with the managed settings removed as root | 32 calls of 32: the account's sessions, messages to them, cloud sessions, other environments, triggers, connectors, skills, plugins, artifacts, files, the creation of an API key, a sign-in from inside, Anthropic's own MCP servers |
