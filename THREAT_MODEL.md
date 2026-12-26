@@ -3,8 +3,9 @@
 What a sandbox protects, against what, and what it does not. It is written before the code: most controls are still to be built, and the **State** column says which.
 
 - **Seen in F1**: tried on Docker Sandboxes, with a test proxy, on 2026-12-22 and 2026-12-23 ([ADR 0001](docs/adr/0001-runtime.md)).
+- **Seen in F2**: the same, with Claude Code's login confined, from 2026-12-23 to 2026-12-26 ([ADR 0002](docs/adr/0002-agents.md)).
 - **In place**: a setting, an account or a check that already works, on GitHub or on my machine.
-- **M1 to M8, F2 to F5, I1 to I3**: comes with that entry of the [plan](docs/plan.md).
+- **M1 to M8, F3 to F5, I1 to I3**: comes with that entry of the [plan](docs/plan.md).
 
 The reasons behind each control are in the plan's [Design](docs/plan.md#design). This page is updated when a control is built, measured or found wanting.
 
@@ -57,11 +58,11 @@ An AI coding agent is root in a VM. It reads web pages, issues and repos, so **I
 
 | # | Threat | Control | State |
 |---|---|---|---|
-| C8 | An identity copied out and used elsewhere, or after `destroy` | None enters the VM: the proxy adds it. Revoked at `destroy`. Remote control's own secrets are the exception so far (N16) | Claude login seen in F1; M3, M4 |
+| C8 | An identity copied out and used elsewhere, or after `destroy` | None enters the VM: the proxy adds it. Revoked at `destroy` | Claude login, remote control's secrets and the logout seen in F2; M3, M4 |
 | C9 | The proxy sending a credential to another host, or serving another sandbox | The destination is fixed when the connection opens; the TLS name, each request's host and the server's certificate must match; one port and one password per sandbox | One port each seen in F1; M3 |
 | C10 | An attacker's account reached with a login they hand to the agent | Every login sent from inside is removed on the identities' hosts and the agents' providers. On hosts of `network.write`, only `git`'s fetch passes. Elsewhere, reads only | M3, M4 |
-| C11 | My accounts, or an organization's data, used through the Claude login | The proxy adds it only to Claude Code's own calls and remote control's, and refuses connectors, cloud sessions and my other sessions. No repo or data of that organization enters a sandbox | F2, then M4 |
-| C12 | An agent taken over in one sandbox instructing another, or a session of mine | Every sandbox and my own sessions refuse messages from other sessions; the tools are denied, and the proxy refuses the calls | F2, then M4 and M6 |
+| C11 | My accounts, or an organization's data, used through the Claude login | The proxy adds it only to Claude Code's own calls and remote control's, and refuses connectors, cloud sessions and my other sessions. No repo or data of that organization enters a sandbox | Seen in F2; M4 |
+| C12 | An agent taken over in one sandbox instructing another, or a session of mine | Every sandbox and my own sessions refuse messages from other sessions; the tools are denied, and the proxy refuses the calls | The proxy's refusal seen in F2, the one on the receiving side not shown; M4, M6 |
 | C13 | A credential left behind by a `destroy` that failed | A manifest written before each resource is made; `destroy` runs again from it | M2, M4 |
 | C14 | A sandbox, or the CLI's account, in doubt | `rebuild` with new identities; for the account, a recovery of its own: account made again, credentials rotated, the bot's tokens revoked | M2; recovery: [Isolation](docs/plan.md#isolation) |
 
@@ -124,7 +125,7 @@ Said plainly, so that nobody counts on it.
 | N10 | A `network.write` host marked `any: true` |
 | N11 | Uploads the proxy cannot read, where the config lets them through (`network.unreadable: allow`). Without it, still a binary file under 4 KB sent in base64, unless it is a common archive: keys, signatures and icons look the same. Also a larger one cut in lines unlike those of PEM and MIME: a list of names looks the same. In a `git push`, also a value cut between a folder's name and the names in it |
 | N12 | What the agents send to their providers: the conversation, so what they read, unchecked |
-| N13 | Claude Code's telemetry and error reporting, left on because remote control needs them: the calls the proxy has to pass go to hosts shared by many customers (F2) |
+| N13 | Claude Code's telemetry and error reporting, left on because remote control needs them: the proxy passes only the feature flags, to Anthropic's own host, and refuses the uploads (F2) |
 | N14 | What Claude runs on Anthropic's servers, such as web search: it reaches the internet whatever the sandbox's network (F2) |
 
 **The Claude account**
@@ -132,7 +133,7 @@ Said plainly, so that nobody counts on it.
 | # | What remains |
 |---|---|
 | N15 | Cloud sessions, my other sessions, and the account's skills and plugins are refused by undocumented paths, which a Claude Code update may change. If they open again, a cloud session is a way out on my subscription, other sessions can be read, and changed skills can run as me where my own sessions share the account |
-| N16 | Remote control's own secrets, which sat in the VM in F1: a trusted device's token, its connection's key and a session's token. F2 tries to keep them in the proxy too; until it shows that, root in the VM can copy them. The Claude login itself as well, if F2 shows that the proxy cannot confine it |
+| N16 | Claude Code runs with its permission prompts off by default (F2): nothing asks before an agent deletes its own work or pushes to its own branches. The limits are the VM, its identities and the proxy |
 | N17 | On an organization's account, its admins set Claude Code's policy, hooks included, in every sandbox |
 | N18 | A break-in on my claude.ai account: every sandbox's sessions, with only its 2FA in the way where trusted devices are not required |
 
