@@ -198,9 +198,8 @@ func TestCreateRefuses(t *testing.T) {
 
 // What starts with a VM runs before Audit: a rule added while the VM was stopped is seen first.
 func TestStartRefuses(t *testing.T) {
-	open := map[string]any{"id": "x", "scope": "global", "applies_to": "all", "resource_type": "network", "decision": "allow", "resources": []any{"**"}, "status": "active"}
 	for name, change1 := range map[string]func(*world){
-		"a rule for all": func(w *world) { w.Rules = append(w.Rules, open) },
+		"a rule for all": func(w *world) { w.Rules = append(w.Rules, allowAll()) },
 		"another VM's for all": func(w *world) {
 			a := allow("not-mine", "example.com")
 			a["applies_to"] = "all"
@@ -298,22 +297,20 @@ func TestAuditRefuses(t *testing.T) {
 		"a file rule of another name":    {add(func(a map[string]any) { a["resource_type"] = "filesystem:write" }), "opens more"},
 		"a network rule posing as files": {add(func(a map[string]any) { a["id"] = "default-fs-read-allow-all"; a["resources"] = []any{"**"} }), "opens more"},
 		"a decision that is not known":   {add(func(a map[string]any) { a["decision"] = "ask" }), "opens more"},
-		"everything open": {func(w *world) {
-			w.Rules = append(w.Rules, map[string]any{"id": "x", "scope": "global", "applies_to": "all", "resource_type": "network", "decision": "allow", "resources": []any{"**"}, "status": "active"})
-		}, "opens more"},
-		"folders not told":           {inspect("host_mounts", "gone"), "does not say"},
-		"folders added not told":     {inspect("runtime_mounts", nil), "does not say"},
-		"a working folder not told":  {inspect("working_dir", nil), "does not say"},
-		"MCP servers not told":       {inspect("mcp_servers", "gone"), "does not say"},
-		"its port refused":           {add(func(a map[string]any) { a["decision"] = "deny" }), "closes the VM's port"},
-		"every port refused":         {add(func(a map[string]any) { a["decision"], a["resources"] = "deny", []any{"localhost"} }), "closes the VM's port"},
-		"nothing refused by default": {func(w *world) { w.Rules = w.Rules[:2] }, "by default"},
-		"the refusal off":            {func(w *world) { w.Rules[2]["status"] = "inactive" }, "by default"},
-		"a refusal of one host":      {func(w *world) { w.Rules[2]["resources"] = []any{"example.com"} }, "by default"},
-		"a setting changed since":    {func(w *world) { w.Settings["browser.enabled"] = true }, "browser.enabled"},
-		"sbx changed since":          {func(w *world) { w.Server = "v0.58.0" }, "daemon"},
-		"two answers":                {func(w *world) { w.Noise = "{}" }, "more than one"},
-		"an answer cut":              {func(w *world) { w.Noise = "]" }, "more than one"},
+		"everything open":                {func(w *world) { w.Rules = append(w.Rules, allowAll()) }, "opens more"},
+		"folders not told":               {inspect("host_mounts", "gone"), "does not say"},
+		"folders added not told":         {inspect("runtime_mounts", nil), "does not say"},
+		"a working folder not told":      {inspect("working_dir", nil), "does not say"},
+		"MCP servers not told":           {inspect("mcp_servers", "gone"), "does not say"},
+		"its port refused":               {add(func(a map[string]any) { a["decision"] = "deny" }), "closes the VM's port"},
+		"every port refused":             {add(func(a map[string]any) { a["decision"], a["resources"] = "deny", []any{"localhost"} }), "closes the VM's port"},
+		"nothing refused by default":     {func(w *world) { w.Rules = w.Rules[:2] }, "by default"},
+		"the refusal off":                {func(w *world) { w.Rules[2]["status"] = "inactive" }, "by default"},
+		"a refusal of one host":          {func(w *world) { w.Rules[2]["resources"] = []any{"example.com"} }, "by default"},
+		"a setting changed since":        {func(w *world) { w.Settings["browser.enabled"] = true }, "browser.enabled"},
+		"sbx changed since":              {func(w *world) { w.Server = "v0.58.0" }, "daemon"},
+		"two answers":                    {func(w *world) { w.Noise = "{}" }, "more than one"},
+		"an answer cut":                  {func(w *world) { w.Noise = "]" }, "more than one"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, dir := stand(t)

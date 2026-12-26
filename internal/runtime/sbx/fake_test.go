@@ -65,6 +65,12 @@ func allow(vm, address string) map[string]any {
 		"editable": true, "sandbox_id": vm, "provenance": map[string]any{"created_via": "added"}, "actions": []any{"net:connect:tcp"}}
 }
 
+// allowAll opens the whole network to all the VMs.
+func allowAll() map[string]any {
+	return map[string]any{"id": "x", "scope": "global", "applies_to": "all", "resource_type": "network", "decision": "allow",
+		"resources": []any{"**"}, "status": "active"}
+}
+
 func loadWorld(dir string) *world {
 	w := &world{}
 	b, err := os.ReadFile(filepath.Join(dir, "world.json"))

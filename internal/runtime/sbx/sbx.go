@@ -219,12 +219,7 @@ func (r *Runtime) environment(vm string, w Way) (string, error) {
 		return "", err
 	}
 	url := fmt.Sprintf("http://kav:%s@%s:%d", w.Password, host, w.Port)
-	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
-		_, err = fmt.Fprintf(f, "%s=%s\n", name, url)
-		if err != nil {
-			break
-		}
-	}
+	_, err = fmt.Fprintf(f, "HTTP_PROXY=%[1]s\nHTTPS_PROXY=%[1]s\nhttp_proxy=%[1]s\nhttps_proxy=%[1]s\n", url)
 	if err := errors.Join(err, f.Close()); err != nil {
 		return "", errors.Join(err, os.Remove(f.Name()))
 	}
