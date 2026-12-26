@@ -529,6 +529,7 @@ type journal struct {
 	mu   sync.Mutex
 	f    *os.File
 	size int64
+	late int64 // the size to reach before another try, once the file could not be put aside
 }
 
 func openLog(path string) (*journal, error) {
@@ -552,12 +553,14 @@ func (j *journal) open() error {
 func (j *journal) Write(b []byte) (int, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.size+int64(len(b)) > j.most {
-		if err := errors.Join(j.f.Close(), disk.Replace(j.path, j.path+".1")); err != nil {
-			return 0, errors.Join(err, j.open())
-		}
+	if j.size+int64(len(b)) > max(j.most, j.late) {
+		aside := errors.Join(j.f.Close(), disk.Replace(j.path, j.path+".1"))
 		if err := j.open(); err != nil {
 			return 0, err
+		}
+		j.late = 0
+		if aside != nil { // on Windows, another program reads it: a log over its size is better than one that says nothing
+			j.late = j.size + max(j.most/16, int64(len(b))) // each try can wait for a second, and the requests with it
 		}
 	}
 	n, err := j.f.Write(b)

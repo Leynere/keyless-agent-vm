@@ -971,6 +971,66 @@ func TestSide(t *testing.T) {
 	}
 }
 
+// A log that cannot be put aside still gets every line, and does not wait at each one.
+func TestJournalHeld(t *testing.T) {
+	for what, hold := range map[string]func(path string) (free func() error, err error){
+		"by a reader": func(path string) (func() error, error) { // Windows then refuses to rename it
+			f, err := os.Open(path)
+			return f.Close, err
+		},
+		"by what is in its place": func(path string) (func() error, error) { // on every system
+			return func() error { return os.RemoveAll(path + ".1") }, os.MkdirAll(filepath.Join(path+".1", "x"), 0o700)
+		},
+	} {
+		t.Run(what, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "a.log")
+			j, err := openLog(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Close() //nolint:errcheck // a test's
+			j.most = 1600
+			line := func(i int) string { return fmt.Sprintf("line %03d\n", i) }
+			write := func(from, to int) {
+				t.Helper()
+				for i := from; i < to; i++ {
+					if n, err := io.WriteString(j, line(i)); err != nil || n != len(line(i)) {
+						t.Fatalf("line %d: %d, %v", i, n, err)
+					}
+				}
+			}
+			write(0, 177) // the next one is over the limit
+			free, err := hold(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			begun := time.Now()
+			write(177, 187) // within the margin: one try, of about a second
+			if took := time.Since(begun); took > 5*time.Second {
+				t.Errorf("ten lines took %s", took)
+			}
+			old, _ := os.ReadFile(path + ".1") // a system that lets it be renamed has put it aside
+			now, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range 187 {
+				if !strings.Contains(string(old)+string(now), line(i)) {
+					t.Fatalf("line %d is lost", i)
+				}
+			}
+			if err := free(); err != nil {
+				t.Fatal(err)
+			}
+			write(187, 400)
+			if info, err := os.Stat(path + ".1"); err != nil || info.IsDir() || j.size > j.most || j.late != 0 {
+				t.Errorf("never put aside again: %v, %d bytes", err, j.size)
+			}
+		})
+	}
+}
+
 func TestJournal(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "a.log")
 	for range 2 { // a second process goes on in the same file
