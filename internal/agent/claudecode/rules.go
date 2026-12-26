@@ -52,6 +52,7 @@ type doing struct {
 	token  string // on the sign-in's host: the path, for a call that carries or gives the login
 	signIn *Code  // of a sign-in
 	client string
+	ends   string      // the refresh token that a logout has Anthropic revoke
 	cut    bool        // the answer of a renewal before this one was not seen, or for a sign-in, of a sign-in
 	noted  bool        // by await, for this one
 	sent   atomic.Bool // it got a connection to Anthropic, which may have received it from then on
@@ -412,6 +413,9 @@ func (l *Login) judgeToken(r *http.Request, body []byte) (string, error) {
 	switch {
 	case slices.Contains(l.held.RefreshGiven, token):
 		login = l.held.Refresh
+		if d.token == revokePath {
+			d.ends = login
+		}
 	case d.token == revokePath && slices.Contains(l.held.AccessGiven, token):
 		login = l.held.Access
 	}
@@ -587,6 +591,10 @@ func (l *Login) answerToken(a *http.Response) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if d.ends != "" && d.ends == l.held.Refresh && worked(a.StatusCode) { // kept all the same: destroy checks that it is refused
+		l.held.Revoked, l.held.Refused = true, true
+		_ = l.save() // or after a restart, the next renewal says it
+	}
 	out := body
 	if d.token == tokenPath && worked(a.StatusCode) {
 		if out, err = l.keepLogin(body, d); err != nil {

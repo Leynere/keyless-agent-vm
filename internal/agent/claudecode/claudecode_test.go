@@ -1171,6 +1171,36 @@ func TestSandboxLogout(t *testing.T) {
 			t.Errorf("sent %s", r.body)
 		}
 	}
+
+	for what, c := range map[string]struct {
+		access bool
+		status int
+		in     bool
+	}{"accepted": {false, 200, false}, "refused": {false, 400, true}, "in doubt": {false, 503, true}, "of the access token alone": {true, 200, true}} {
+		b := newBox(t)
+		given := b.login.held.RefreshGiven[0]
+		if c.access {
+			given = b.login.held.AccessGiven[0]
+		}
+		b.says(c.status, "{}")
+		b.send("POST", to, `{"token":"`+given+`"}`)
+		b.load()
+		if h := b.login.held; b.login.SignedIn() != c.in || h.Revoked == c.in || h.Access != realLogin || h.Refresh != realRenew {
+			t.Errorf("a logout, %s: signed in %v, %+v", what, b.login.SignedIn(), h.grant)
+		}
+	}
+
+	// A sign-in that came before the answer gave another login, which the logout is not about.
+	b = newBox(t)
+	b.answer = func(w http.ResponseWriter, _ *http.Request) {
+		b.login.mu.Lock()
+		defer b.login.mu.Unlock()
+		b.login.held.Refresh = realNext
+		_, _ = io.WriteString(w, "{}")
+	}
+	if b.send("POST", to, `{"token":"`+b.login.held.RefreshGiven[0]+`"}`); !b.login.SignedIn() {
+		t.Error("the logout of a login before ends the one that is held")
+	}
 }
 
 func TestAnswersBlocked(t *testing.T) {

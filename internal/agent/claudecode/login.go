@@ -48,7 +48,7 @@ type grant struct {
 	Client  string `json:"client"`  // the id that Claude Code gives itself, asked for at the logout
 	Cut     bool   `json:"cut"`     // the answer of a renewal was not seen: Anthropic may have given another login
 	Revoked bool   `json:"revoked"` // Anthropic said so of the refresh token: a renewal gives nothing anymore
-	Refused bool   `json:"refused"` // a renewal was, so its owner has to sign in again
+	Refused bool   `json:"refused"` // a renewal was, or the sandbox logged out, so its owner has to sign in again
 }
 
 // secrets are what the store keeps. A login's old placeholders stand for the current one: Anthropic refuses the old token
@@ -111,7 +111,7 @@ func (l *Login) setOpen(c *Code) {
 	l.open = c
 }
 
-// SignedIn says whether a login is held, that Anthropic did not refuse.
+// SignedIn says whether a login is held, that Anthropic did not refuse and that the sandbox did not log out.
 func (l *Login) SignedIn() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
