@@ -53,6 +53,7 @@ type grant struct {
 type secrets struct {
 	grant
 	Past         []grant  `json:"past"` // logins that another sign-in replaced, or that came too late: still to revoke
+	Lost         bool     `json:"lost"` // the answer of a sign-in was not seen: Anthropic may have given a login that is not here
 	AccessGiven  []string `json:"access_given"`
 	RefreshGiven []string `json:"refresh_given"`
 	Device       swap     `json:"device"`
@@ -315,6 +316,7 @@ func (l *Login) keepLogin(body []byte, d *doing) ([]byte, error) {
 		return nil, errors.New("this answer to a sign-in or a renewal gives no login")
 	}
 	if d.signIn {
+		l.held.Lost = d.cut // this one is here; one that was lost before it still is
 		if !l.open {
 			l.held.Past = append(l.held.Past, grant{Access: access, Refresh: refresh, Client: d.client})
 			return nil, errors.Join(errors.New("this login came after the sign-in was closed: the sandbox does not get it"), l.save())

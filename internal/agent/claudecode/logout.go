@@ -34,6 +34,9 @@ func (l *Login) Logout(ctx context.Context) error {
 	if l.held.Access != "" {
 		errs = append(errs, l.revoke(ctx, &l.held.grant))
 	}
+	if l.held.Lost {
+		errs = append(errs, errors.New("a sign-in to Claude was cut before its answer came, so a login that is not held here may still work: "+onlyThere))
+	}
 	if err := errors.Join(errs...); err != nil {
 		return errors.Join(err, l.save())
 	}
@@ -43,6 +46,8 @@ func (l *Login) Logout(ctx context.Context) error {
 	l.held, l.open = secrets{}, false
 	return nil
 }
+
+const onlyThere = "only claude.ai can show it and remove it"
 
 func (l *Login) revoke(ctx context.Context, g *grant) error {
 	if g.Cut { // when it can still be renewed, no other login was given
@@ -97,7 +102,7 @@ func (l *Login) revoke(ctx context.Context, g *grant) error {
 	case !dead(status, body):
 		return still("a renewal", status)
 	case g.Cut:
-		return errors.New("a renewal of the Claude login was cut before its answer came, so a newer login may still work: only claude.ai can show it and remove it")
+		return errors.New("a renewal of the Claude login was cut before its answer came, so a newer login may still work: " + onlyThere)
 	}
 	return nil
 }

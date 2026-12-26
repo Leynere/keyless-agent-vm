@@ -49,7 +49,7 @@ type doing struct {
 	token  string // on the sign-in's host: the path, for a call that carries or gives the login
 	signIn bool   // one that was opened
 	client string
-	cut    bool   // the answer of a renewal before this one was not seen
+	cut    bool   // the answer of a renewal before this one was not seen, or for a sign-in, of a sign-in
 	next   func() // lets the next sign-in or renewal go
 	end    func()
 }
@@ -348,7 +348,7 @@ func (l *Login) judgeToken(r *http.Request, body []byte) (string, error) {
 				return "a sign-in", errors.New("no sign-in is open: the sandbox's owner opens one, and signs in")
 			}
 			d.signIn = true
-			return "a sign-in", nil
+			return "a sign-in", l.await(d)
 		case "refresh_token":
 		default:
 			return "", errors.New("only a sign-in with a code and a renewal pass there")
@@ -372,9 +372,7 @@ func (l *Login) judgeToken(r *http.Request, body []byte) (string, error) {
 		return asks, errUnknown
 	}
 	if d.token == tokenPath {
-		d.cut, l.held.Cut = l.held.Cut, true
-		if err := l.save(); err != nil { // nor would its answer be
-			l.held.Cut = d.cut
+		if err := l.await(d); err != nil {
 			return asks, err
 		}
 	}
@@ -382,6 +380,25 @@ func (l *Login) judgeToken(r *http.Request, body []byte) (string, error) {
 	r.Header.Set("Content-Length", strconv.Itoa(len(changed)))
 	r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(changed)), int64(len(changed))
 	return asks, nil
+}
+
+// doubt is what says that an answer was not seen: of a sign-in, or of a renewal.
+func (l *Login) doubt(d *doing) *bool {
+	if d.signIn {
+		return &l.held.Lost
+	}
+	return &l.held.Cut
+}
+
+// await notes that Anthropic may give a login, before it is asked for one: if its answer is never seen, the logout knows.
+func (l *Login) await(d *doing) error {
+	doubt := l.doubt(d)
+	d.cut, *doubt = *doubt, true
+	err := l.save()
+	if err != nil { // nor would its answer be
+		*doubt = d.cut
+	}
+	return err
 }
 
 const maxAnswer = 4 << 20 // bytes of an answer that is read whole
@@ -476,8 +493,8 @@ func (l *Login) answerToken(a *http.Response) error {
 	} else if err := l.clean(body, true); err != nil {
 		return err
 	}
-	if d.token == tokenPath && !d.signIn && !d.cut && denied(a.StatusCode) { // refused: nothing was given
-		l.held.Cut = false
+	if d.token == tokenPath && !d.cut && denied(a.StatusCode) { // refused: nothing was given
+		*l.doubt(d) = false
 		_ = l.save() // or the logout says that it does not know
 	}
 	replace(a, body, out)

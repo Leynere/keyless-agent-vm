@@ -599,6 +599,127 @@ func TestSignIn(t *testing.T) {
 	}
 }
 
+// Nobody saw the answer of a sign-in: the logout revokes what is held, and never says that nothing works anymore.
+func TestSignInCut(t *testing.T) {
+	const code = `{"grant_type":"authorization_code","code":"x","client_id":"the-client"}`
+	signIn := func(b *box, status int, body string) result {
+		b.login.OpenSignIn()
+		b.says(status, body)
+		return b.send("POST", tokens, code)
+	}
+	logout := func(b *box) (revoked int, err error) {
+		b.login.client = &http.Client{Transport: wire(func(r *http.Request) (int, string) {
+			switch r.URL.Path {
+			case revokePath:
+				revoked++
+				return 200, "{}"
+			case tokenPath:
+				return 400, invalid
+			}
+			return 401, "{}"
+		})}
+		return revoked, b.login.Logout(t.Context())
+	}
+	inDoubt := func(what string, b *box, held int) {
+		t.Helper()
+		b.load() // the proxy started again: the store knows
+		for range 2 {
+			if revoked, err := logout(b); err == nil || !strings.Contains(err.Error(), "claude.ai") || revoked != held || b.store.b == nil {
+				t.Errorf("%s: the logout says %v, after %d logouts and not %d", what, err, revoked, held)
+			}
+		}
+	}
+	sure := func(what string, b *box) {
+		t.Helper()
+		b.load()
+		if _, err := logout(b); err != nil || b.store.b != nil {
+			t.Errorf("%s: the logout says %v", what, err)
+		}
+	}
+	first := func() *box { // no login yet
+		b := &box{t: t, store: &memory{}}
+		b.load()
+		return b
+	}
+
+	for what, answer := range map[string]struct {
+		status int
+		body   string
+	}{
+		"not JSON": {200, "x"}, "half of it": {200, login(realNew, realNext)[:60]}, "empty": {200, ""}, "no login": {200, "{}"}, "Anthropic is down": {502, "x"}, "a redirect": {302, ""},
+	} {
+		b := first()
+		signIn(b, answer.status, answer.body)
+		inDoubt(what, b, 0)
+		b = newBox(t)
+		signIn(b, answer.status, answer.body)
+		inDoubt(what+", with a login before", b, 2)
+	}
+
+	send := func(b *box) *http.Request { // it leaves, and nothing comes back yet
+		t.Helper()
+		b.login.OpenSignIn()
+		r, _ := http.NewRequestWithContext(t.Context(), "POST", tokens, nil)
+		r.Header.Set("Content-Type", "application/json")
+		if err := b.rules[tokenHost].Admit(r); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.rules[tokenHost].Body(r, []byte(code)); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	b := first()
+	b.rules[tokenHost].Ended(send(b))
+	inDoubt("no answer", b, 0)
+	b = first()
+	r := send(b)
+	a := &http.Response{StatusCode: 200, Header: http.Header{}, Request: r, Body: cutBody{io.MultiReader(strings.NewReader(login(realNew, realNext)), iotest.ErrReader(io.ErrUnexpectedEOF))}}
+	if err := b.rules[tokenHost].Answer(a); err == nil {
+		t.Error("an answer that was cut passes")
+	}
+	b.rules[tokenHost].Ended(r)
+	inDoubt("an answer that was cut", b, 0)
+
+	unsaved := func() *box {
+		t.Helper()
+		b := first()
+		b.login.OpenSignIn()
+		b.answer = func(w http.ResponseWriter, _ *http.Request) {
+			b.store.broken = true
+			_, _ = io.WriteString(w, login(realNew, realNext))
+		}
+		blocked(t, "a login that is not saved", b.send("POST", tokens, code))
+		b.store.broken = false
+		return b
+	}
+	b = unsaved()
+	if revoked, err := logout(b); err != nil || revoked != 2 {
+		t.Errorf("a login that is held, and was not saved: %v, %d logouts", err, revoked)
+	}
+	inDoubt("a login that was not saved, then the proxy started again", unsaved(), 0)
+
+	b = first()
+	passed(t, "a wrong code", signIn(b, 400, invalid))
+	sure("a wrong code", b)
+	b = first()
+	passed(t, "a sign-in", signIn(b, 200, login(realNew, realNext)))
+	sure("a sign-in", b)
+
+	b = first() // neither a wrong code nor a new login says anything of the one that was lost
+	signIn(b, 502, "x")
+	passed(t, "a wrong code after it", signIn(b, 400, invalid))
+	inDoubt("a wrong code after one that was cut", b, 0)
+	passed(t, "a sign-in after it", signIn(b, 200, login(realNew, realNext)))
+	inDoubt("a sign-in after one that was cut", b, 2)
+
+	b = first()
+	b.store.broken = true
+	if refused(t, "one that could not be noted", signIn(b, 200, login(realNew, realNext)), "saved"); len(b.got) > 0 || b.login.held.Lost {
+		t.Error("the code is sent with nowhere to keep its login")
+	}
+}
+
 // Anthropic takes a refresh token once: a second renewal waits for the first one, and one that the sandbox leaves goes on.
 func TestOneAtATime(t *testing.T) {
 	b := newBox(t)
