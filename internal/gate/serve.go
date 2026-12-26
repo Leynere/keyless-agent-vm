@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -122,6 +123,7 @@ type Server struct {
 // fails: the command that started it is gone, and nobody knows of it.
 func (s *Server) Serve(ctx context.Context, ready func() error) error {
 	signal.Ignore(syscall.SIGPIPE) // or a ready that fails would kill it on the spot
+	log.SetOutput(io.Discard)      // Go's HTTP client writes there what a server sent: the file of the crashes is for crashes only
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	v, err := vault.Open(s.Dir, s.VM)

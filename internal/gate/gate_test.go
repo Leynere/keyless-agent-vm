@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -71,6 +72,7 @@ func TestMain(m *testing.M) {
 		}}
 		return s.Serve(context.Background(), func() error {
 			if os.Getenv("KAV_CRASH") != "" {
+				log.Print("a server's words") // as net/http does
 				time.AfterFunc(50*time.Millisecond, func() { panic("a bug of the tests") })
 			}
 			_, err := fmt.Println(Ready)
@@ -294,6 +296,9 @@ func TestCrash(t *testing.T) {
 		return err == nil && strings.Contains(string(b), "a bug of the tests")
 	}
 	until(t, "the trace", says)
+	if b, err := os.ReadFile(filepath.Join(g.Dir, vm+crashSuffix)); err != nil || strings.Contains(string(b), "a server's words") {
+		t.Error("more than the crash is in its file:", err)
+	}
 	until(t, "its end", func() bool { return errors.Is(g.Up(ctx, vm), errAbsent) })
 	t.Setenv("KAV_CRASH", "")
 	if err := errors.Join(g.Start(ctx, vm, dev), g.Up(ctx, vm)); err != nil || !says() {
