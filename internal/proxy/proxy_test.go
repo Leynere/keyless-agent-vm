@@ -455,8 +455,8 @@ func TestOnlyItsSandbox(t *testing.T) {
 			t.Errorf("without a password: %v", answer)
 		}
 	}
-	if out := l.log.String(); strings.Count(out, "no password") != 5 {
-		t.Errorf("the log misses a try: %s", out)
+	if out := l.log.String(); strings.Count(out, "no password") != 1 { // the others are counted: TestRepeated
+		t.Errorf("the log misses the first try, or has a line for each: %s", out)
 	}
 	if _, answer := l.raw("GET / HTTP/1.1\r\nHost: example.com\r\nAUTH\r\n\r\n"); answer != 400 {
 		t.Errorf("not a proxy's request: %v", answer)
@@ -684,6 +684,9 @@ func TestClosedStaysClosed(t *testing.T) {
 	l := newLab(t, nil)
 	_ = l.Close()
 	l.Resume()
+	if l.Stopped() || !l.Closed() {
+		t.Error("a proxy that is closed says that a forbidden value stopped it")
+	}
 	if _, _, err := l.begin(t.Context()); !errors.Is(err, errStopped) {
 		t.Error("Resume opens a closed proxy")
 	}

@@ -79,6 +79,10 @@ type Proxy struct {
 	checks  chan struct{} // the heads and bodies checked at one time, one of which can be a push: each can take a processor for a while
 	wait    time.Duration // halfTime, but in the tests
 
+	repeats sync.Mutex
+	last    map[string]time.Time // when a refusal was logged
+	more    map[string]int       // those since then
+
 	mu      sync.Mutex
 	stopped bool
 	closed  bool
@@ -160,7 +164,7 @@ func (p *Proxy) Serve(l net.Listener) error {
 func (p *Proxy) Close() error {
 	p.mu.Lock()
 	p.cut()
-	p.stopped, p.closed = true, true
+	p.closed = true
 	p.mu.Unlock()
 	return errors.Join(p.outer.Close(), p.inner.Close())
 }
@@ -169,7 +173,7 @@ func (p *Proxy) Close() error {
 func (p *Proxy) Resume() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.stopped && !p.closed {
+	if p.stopped && !p.closed { // running stays cut in one that is closed
 		p.stopped = false
 		p.running, p.cut = context.WithCancel(context.Background())
 	}
@@ -177,13 +181,27 @@ func (p *Proxy) Resume() {
 
 func (p *Proxy) stop(f *values.Found) {
 	p.mu.Lock()
-	first := !p.stopped
+	first := !p.stopped && !p.closed
 	p.stopped = true
 	p.cut()
 	p.mu.Unlock()
 	if first && p.OnStop != nil {
 		p.OnStop(f)
 	}
+}
+
+// Stopped says whether a forbidden value closed the proxy.
+func (p *Proxy) Stopped() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stopped
+}
+
+// Closed says whether Close was called.
+func (p *Proxy) Closed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
 }
 
 // ExpectTest says which value the self-test is about to send, and Tested whether it came.
@@ -220,7 +238,7 @@ func (p *Proxy) begin(ctx context.Context) (context.Context, context.CancelFunc,
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.stopped {
+	if p.stopped || p.closed {
 		<-p.flying
 		return nil, nil, errStopped
 	}
@@ -230,14 +248,33 @@ func (p *Proxy) begin(ctx context.Context) (context.Context, context.CancelFunc,
 	return both{run, ctx}, sync.OnceFunc(func() { unlink(); cancel(); <-p.flying }), nil
 }
 
+// badHost is logged instead of the error of split, which can hold what was sent.
+const badHost = "a host or a port that cannot be read"
+
+// repeated logs a refusal that costs nothing to whoever is refused: the first one, then a count now and then. A line for each
+// would push out of the log what came before.
+func (p *Proxy) repeated(why string) {
+	p.repeats.Lock()
+	defer p.repeats.Unlock()
+	if p.last == nil {
+		p.last, p.more = map[string]time.Time{}, map[string]int{}
+	}
+	if time.Since(p.last[why]) < 10*time.Second {
+		p.more[why]++
+		return
+	}
+	p.Log.Info("refused", "why", why, "not_logged_before", p.more[why])
+	p.last[why], p.more[why] = time.Now(), 0
+}
+
 // turnAway answers a request that begin refused.
 func (p *Proxy) turnAway(w http.ResponseWriter, r *http.Request, why error) {
 	if errors.Is(why, errBusy) {
-		p.Log.Info("refused", "why", "too many requests at one time")
+		p.repeated("too many requests at one time")
 		refuse(w, r, http.StatusServiceUnavailable, why)
 		return
 	}
-	p.Log.Info("refused", "why", "stopped")
+	p.repeated("stopped")
 	refuse(w, r, http.StatusForbidden, why)
 }
 
@@ -308,7 +345,7 @@ func (*heldBody) Close() error { return nil }
 func (p *Proxy) serveOuter(w http.ResponseWriter, r *http.Request) {
 	_, password, _ := (&http.Request{Header: http.Header{"Authorization": r.Header["Proxy-Authorization"]}}).BasicAuth()
 	if subtle.ConstantTimeCompare([]byte(password), []byte(p.Password)) != 1 { // its length is no secret
-		p.Log.Info("refused", "why", "no password of the sandbox")
+		p.repeated("no password of the sandbox")
 		w.Header().Set("Proxy-Authenticate", `Basic realm="keyless-agent-vm"`)
 		refuse(w, r, http.StatusProxyAuthRequired, errors.New("this proxy is for its own sandbox"))
 		return
@@ -320,13 +357,13 @@ func (p *Proxy) serveOuter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Scheme != "http" || r.URL.Host == "" {
-		p.Log.Info("refused", "why", "not a request to a proxy")
+		p.repeated("not a request to a proxy")
 		refuse(w, r, http.StatusBadRequest, errors.New("this is a proxy: it takes the full URL of a plain HTTP request, or CONNECT"))
 		return
 	}
 	host, port, err := split(r.URL.Host, 80)
 	if err != nil {
-		p.Log.Info("refused", "why", err.Error())
+		p.repeated(badHost)
 		refuse(w, r, http.StatusBadRequest, err)
 		return
 	}
@@ -353,7 +390,7 @@ func split(hostport string, port uint16) (string, uint16, error) {
 func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	host, port, err := split(r.Host, 443)
 	if err != nil {
-		p.Log.Info("refused", "why", err.Error())
+		p.repeated(badHost)
 		refuse(w, r, http.StatusBadRequest, err)
 		return
 	}
@@ -441,7 +478,7 @@ func (p *Proxy) serveInner(w http.ResponseWriter, r *http.Request) {
 	t := r.Context().Value(tunnelKey{}).(*tunnel)
 	host, port, err := split(r.Host, 443)
 	if err != nil || host != t.host || port != t.port && port != 443 {
-		p.Log.Info("refused", "why", "a request for another host than its tunnel's") // no name: it was not checked
+		p.repeated("a request for another host than its tunnel's") // no name: it was not checked
 		refuse(w, r, http.StatusMisdirectedRequest, errors.New("the request's host is not the one the connection was opened to"))
 		return
 	}

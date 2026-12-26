@@ -6,6 +6,7 @@ package claudecode
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -36,7 +37,8 @@ type Login struct {
 
 	mu   sync.Mutex
 	held secrets
-	open bool // for one sign-in
+	open *Code // of the sign-in that may pass, if any
+	adds bool  // its trusted device is on its way
 }
 
 // grant is what one sign-in gave, or its last renewal.
@@ -46,6 +48,7 @@ type grant struct {
 	Client  string `json:"client"`  // the id that Claude Code gives itself, asked for at the logout
 	Cut     bool   `json:"cut"`     // the answer of a renewal was not seen: Anthropic may have given another login
 	Revoked bool   `json:"revoked"` // Anthropic said so of the refresh token: a renewal gives nothing anymore
+	Refused bool   `json:"refused"` // a renewal was, or the sandbox logged out, so its owner has to sign in again
 }
 
 // secrets are what the store keeps. A login's old placeholders stand for the current one: Anthropic refuses the old token
@@ -95,24 +98,24 @@ func New(store Store, client *http.Client) (*Login, error) {
 	return l, nil
 }
 
-// OpenSignIn lets one sign-in through, until it succeeds or CloseSignIn. It is closed the rest of the time, or an agent could
-// sign the sandbox in to somebody else's account, and send there what it holds.
-func (l *Login) OpenSignIn() { l.setOpen(true) }
+// OpenSignIn lets one sign-in through, with this code only and once, until CloseSignIn. With another one, an agent could sign
+// the sandbox in to somebody else's account, and send there what it holds.
+func (l *Login) OpenSignIn(c Code) { l.setOpen(&c) }
 
 // CloseSignIn ends OpenSignIn.
-func (l *Login) CloseSignIn() { l.setOpen(false) }
+func (l *Login) CloseSignIn() { l.setOpen(nil) }
 
-func (l *Login) setOpen(open bool) {
+func (l *Login) setOpen(c *Code) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.open = open
+	l.open = c
 }
 
-// SignedIn says whether a login is held.
+// SignedIn says whether a login is held, that Anthropic did not refuse and that the sandbox did not log out.
 func (l *Login) SignedIn() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.held.Access != ""
+	return l.held.Access != "" && !l.held.Refused
 }
 
 // save is called with the lock.
@@ -315,9 +318,9 @@ func (l *Login) keepLogin(body []byte, d *doing) ([]byte, error) {
 	if access == "" {
 		return nil, errors.New("this answer to a sign-in or a renewal gives no login")
 	}
-	if d.signIn {
+	if d.signIn != nil {
 		l.held.Lost = d.cut // this one is here; one that was lost before it still is
-		if !l.open {
+		if l.open != d.signIn {
 			l.held.Past = append(l.held.Past, grant{Access: access, Refresh: refresh, Client: d.client})
 			return nil, errors.Join(errors.New("this login came after the sign-in was closed: the sandbox does not get it"), l.save())
 		}
@@ -326,9 +329,9 @@ func (l *Login) keepLogin(body []byte, d *doing) ([]byte, error) {
 		}
 		l.held.grant = grant{}
 		l.held.Device = swap{} // the account may be another one
-		l.open = false
+		l.open = nil
 	}
-	l.held.Access, l.held.Cut, l.held.Revoked = access, false, false
+	l.held.Access, l.held.Cut, l.held.Revoked, l.held.Refused = access, false, false, false
 	l.held.AccessGiven = last(append(l.held.AccessGiven, placeholder(access)), maxGiven)
 	if refresh != "" {
 		l.held.Refresh = refresh
@@ -378,19 +381,9 @@ func (l *Login) keepRemote(body []byte, c *call, path string) ([]byte, error) {
 			l.held.Environments = known(l.held.Environments, id, maxEnvironments)
 		}
 	}
-	from, polled := body, strings.HasSuffix(path, "/work/poll")
-	if polled {
-		from = all["data"] // the work itself has an id too
-	}
-	if len(from) > 0 && (path == sessions || polled) {
-		err := each(from, func(name, value string) error {
-			if name == "id" && given.MatchString(value) && !strings.HasPrefix(value, "env_") {
-				l.held.Sessions = known(l.held.Sessions, bare(value), maxSessions)
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
+	for _, id := range sessionsOf(all, path) {
+		if given.MatchString(id) && !strings.HasPrefix(id, "env_") {
+			l.held.Sessions = known(l.held.Sessions, bare(id), maxSessions)
 		}
 	}
 	out, err := edit(body, func(name, value string) (string, error) { return l.hide(name, value, maxDepth) })
@@ -408,6 +401,25 @@ func (l *Login) keepRemote(body []byte, c *call, path string) ([]byte, error) {
 	}
 	kept = true
 	return out, l.clean(out, c.answer == gives)
+}
+
+// sessionsOf gives the ids of the session that an answer is about, from where F2 saw Anthropic write them. Another session that
+// it speaks of, such as a parent, is not the sandbox's.
+func sessionsOf(all map[string]jsontext.Value, path string) []string {
+	in := func(name string) string {
+		one, err := object(all[name])
+		if err != nil {
+			return ""
+		}
+		return text(one["id"])
+	}
+	switch {
+	case path == sessions:
+		return []string{in("session"), text(all["id"])}
+	case strings.HasSuffix(path, "/work/poll"):
+		return []string{in("data")} // the work itself has an id too
+	}
+	return nil
 }
 
 // bare gives a session's id without its kind: the same session is cse_x on some paths, and session_x on others.

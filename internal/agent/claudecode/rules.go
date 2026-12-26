@@ -3,6 +3,7 @@ package claudecode
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -27,7 +28,7 @@ import (
 // Rules gives the proxy its rules for Anthropic's hosts, and for those of Claude Code's telemetry.
 func (l *Login) Rules() map[string]*proxy.Rule {
 	all := map[string]*proxy.Rule{
-		apiHost:   {Admit: l.admitAPI, Body: l.judgeAPI, Answer: l.answerAPI, Refusal: refusal, Unchecked: true, LogPath: true},
+		apiHost:   {Admit: l.admitAPI, Body: l.judgeAPI, Answer: l.answerAPI, Ended: l.ended, Refusal: refusal, Unchecked: true, LogPath: true},
 		tokenHost: {Admit: l.admitToken, Body: l.judgeToken, Answer: l.answerToken, Ended: l.ended, Refusal: refusal, LogPath: true},
 	}
 	for host, why := range closed {
@@ -49,12 +50,13 @@ func refusal(_ *http.Request, _ []byte, why string) (int, string, []byte) {
 type doing struct {
 	*call         // on the API
 	token  string // on the sign-in's host: the path, for a call that carries or gives the login
-	signIn bool   // one that was opened
+	signIn *Code  // of a sign-in
 	client string
+	ends   string      // the refresh token that a logout has Anthropic revoke
 	cut    bool        // the answer of a renewal before this one was not seen, or for a sign-in, of a sign-in
 	noted  bool        // by await, for this one
 	sent   atomic.Bool // it got a connection to Anthropic, which may have received it from then on
-	next   func()      // lets the next sign-in or renewal go
+	next   func()      // lets the next sign-in or renewal go, or the next trusted device
 	end    func()
 }
 
@@ -124,7 +126,7 @@ func (l *Login) admitAPI(r *http.Request) error {
 		return errEnvironment
 	case sessionID != "" && !slices.Contains(l.held.Sessions, bare(sessionID)):
 		return errSession
-	case r.URL.Path == devices && l.held.Device.Real != "":
+	case r.URL.Path == devices && (l.held.Device.Real != "" || l.adds):
 		return errors.New("this sandbox has its trusted device already")
 	}
 	query, err := url.QueryUnescape(r.URL.RawQuery)
@@ -160,7 +162,16 @@ func (l *Login) admitAPI(r *http.Request) error {
 	if device != "" && device == l.held.Device.Given {
 		r.Header.Set("X-Trusted-Device-Token", l.held.Device.Real)
 	}
-	(&doing{call: c}).in(r)
+	d := &doing{call: c}
+	if r.URL.Path == devices { // two at once would each get one, and only the last would be kept
+		l.adds = true
+		d.next = func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.adds = false
+		}
+	}
+	d.in(r)
 	return nil
 }
 
@@ -184,7 +195,7 @@ func (l *Login) judgeAPI(r *http.Request, body []byte) (string, error) {
 }
 
 // judgeQuestion refuses the one part of a question that would open another way out with the account's name on it: MCP servers
-// that Anthropic calls. It names the tools that Anthropic runs, for the log.
+// that Anthropic calls. It names the tools that Anthropic runs, for the log, and says when it is given an address to read.
 func judgeQuestion(body []byte) (string, error) {
 	all, err := object(body)
 	if err != nil {
@@ -209,10 +220,27 @@ func judgeQuestion(body []byte) (string, error) {
 			}
 		}
 	}
-	if len(used) == 0 {
-		return "", nil
+	reads := false
+	for _, said := range []jsontext.Value{all["messages"], all["system"]} {
+		if len(said) == 0 {
+			continue
+		}
+		err := each(said, func(name, value string) error { // of an image or a document, wherever it is
+			reads = reads || name == "type" && value == "url"
+			return nil
+		})
+		if err != nil {
+			return "", err
+		}
 	}
-	return "Anthropic's tools: " + strings.Join(slices.Sorted(maps.Keys(used)), ", "), nil
+	var asks []string
+	if len(used) > 0 {
+		asks = append(asks, "Anthropic's tools: "+strings.Join(slices.Sorted(maps.Keys(used)), ", "))
+	}
+	if reads {
+		asks = append(asks, "an address for Anthropic to read")
+	}
+	return strings.Join(asks, "; "), nil
 }
 
 // id finds an environment or a session in a text, by the look of Anthropic's: a branch can be named env_setup.
@@ -313,9 +341,24 @@ func (l *Login) admitToken(r *http.Request) error {
 func (l *Login) alone(ctx context.Context) (next func(), err error) {
 	select {
 	case l.turn <- struct{}{}:
-		return sync.OnceFunc(func() { <-l.turn }), nil
+		if ctx.Err() == nil {
+			return sync.OnceFunc(func() { <-l.turn }), nil
+		}
+		<-l.turn // the sandbox left while it waited: nothing starts for it anymore
 	case <-ctx.Done():
-		return nil, errors.New("another sign-in or renewal of the Claude login is on its way")
+	}
+	return nil, errors.New("another sign-in or renewal of the Claude login is on its way")
+}
+
+// AnswerTime is how long Anthropic may take to answer a sign-in or a renewal.
+const AnswerTime = time.Minute
+
+// Finish waits for the sign-in or the renewal on its way, whose answer is then saved, and lets no other one go. The process
+// that holds the login must not end before: Anthropic gives a login once.
+func (l *Login) Finish() {
+	select {
+	case l.turn <- struct{}{}:
+	case <-time.After(AnswerTime + 5*time.Second): // it is not to happen, and a proxy has to stop
 	}
 }
 
@@ -338,7 +381,7 @@ func (l *Login) judgeToken(r *http.Request, body []byte) (string, error) {
 	if d.token == tokenPath {
 		// It goes to its end, and its answer is kept, whether the sandbox waits for it or not: Anthropic gives a login once, and
 		// the one before no longer works.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Minute)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), AnswerTime)
 		// Go's client tells of the connection before it writes there. It tells of the headers from another goroutine, which can
 		// be too late for ended.
 		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { d.sent.Store(true) }})
@@ -354,10 +397,12 @@ func (l *Login) judgeToken(r *http.Request, body []byte) (string, error) {
 	} else {
 		switch text(all["grant_type"]) {
 		case "authorization_code":
-			if !l.open {
-				return "a sign-in", errors.New("no sign-in is open: the sandbox's owner opens one, and signs in")
+			changed, err := l.signIn(all)
+			if err != nil {
+				return "a sign-in", err
 			}
-			d.signIn = true
+			d.signIn = l.open
+			send(r, changed)
 			return "a sign-in", l.await(d)
 		case "refresh_token":
 		default:
@@ -368,6 +413,9 @@ func (l *Login) judgeToken(r *http.Request, body []byte) (string, error) {
 	switch {
 	case slices.Contains(l.held.RefreshGiven, token):
 		login = l.held.Refresh
+		if d.token == revokePath {
+			d.ends = login
+		}
 	case d.token == revokePath && slices.Contains(l.held.AccessGiven, token):
 		login = l.held.Access
 	}
@@ -376,6 +424,12 @@ func (l *Login) judgeToken(r *http.Request, body []byte) (string, error) {
 	}
 	if all[field], err = json.Marshal(login); err != nil {
 		return asks, errUnknown
+	}
+	if l.held.Client != "" { // with another one, Anthropic could refuse a login that works
+		d.client = l.held.Client
+		if all["client_id"], err = json.Marshal(d.client); err != nil {
+			return asks, errUnknown
+		}
 	}
 	changed, err := json.Marshal(all, json.Deterministic(true))
 	if err != nil {
@@ -386,15 +440,13 @@ func (l *Login) judgeToken(r *http.Request, body []byte) (string, error) {
 			return asks, err
 		}
 	}
-	r.Header.Del("Content-Encoding") // it was decompressed
-	r.Header.Set("Content-Length", strconv.Itoa(len(changed)))
-	r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(changed)), int64(len(changed))
+	send(r, changed)
 	return asks, nil
 }
 
 // doubt is what says that an answer was not seen: of a sign-in, or of a renewal.
 func (l *Login) doubt(d *doing) *bool {
-	if d.signIn {
+	if d.signIn != nil {
 		return &l.held.Lost
 	}
 	return &l.held.Cut
@@ -407,9 +459,17 @@ func (l *Login) await(d *doing) error {
 	err := l.save()
 	if err != nil { // nor would its answer be
 		*doubt = d.cut
+		d.unused()
 	}
 	d.noted = err == nil
 	return err
+}
+
+// unused lets the code of a sign-in that never left be sent again: Anthropic did not take it.
+func (d *doing) unused() {
+	if d.signIn != nil {
+		d.signIn.used = false
+	}
 }
 
 // forgo takes back the note of await for a request that never left, since Anthropic gave nothing for it. The note of one
@@ -417,8 +477,33 @@ func (l *Login) await(d *doing) error {
 func (l *Login) forgo(d *doing) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	d.unused()
 	*l.doubt(d), d.noted = d.cut, false
 	_ = l.save() // or after a restart, the logout says that it does not know
+}
+
+// signIn gives the body of a sign-in with the owner's code, its verifier and its state in the place of the sandbox's own.
+func (l *Login) signIn(asked map[string]jsontext.Value) ([]byte, error) {
+	o := l.open
+	if o == nil || o.used || o.Given == "" {
+		return nil, errors.New("no sign-in is open: the sandbox's owner opens one, and signs in")
+	}
+	if subtle.ConstantTimeCompare([]byte(text(asked["code"])), []byte(o.Given)) != 1 {
+		return nil, errors.New("only the code that the sandbox's owner just gave passes")
+	}
+	o.used = true // Anthropic takes a code once
+	// The last two are the code's too: Anthropic refuses others than those of the link.
+	return json.Marshal(map[string]string{
+		"grant_type": "authorization_code", "code": o.Real, "code_verifier": o.Verifier, "state": o.State,
+		"client_id": text(asked["client_id"]), "redirect_uri": text(asked["redirect_uri"]),
+	}, json.Deterministic(true))
+}
+
+// send replaces the body of a request.
+func send(r *http.Request, body []byte) {
+	r.Header.Del("Content-Encoding") // it was decompressed
+	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
 }
 
 const maxAnswer = 4 << 20 // bytes of an answer that is read whole
@@ -506,6 +591,10 @@ func (l *Login) answerToken(a *http.Response) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if d.ends != "" && d.ends == l.held.Refresh && worked(a.StatusCode) { // kept all the same: destroy checks that it is refused
+		l.held.Revoked, l.held.Refused = true, true
+		_ = l.save() // or after a restart, the next renewal says it
+	}
 	out := body
 	if d.token == tokenPath && worked(a.StatusCode) {
 		if out, err = l.keepLogin(body, d); err != nil {
@@ -514,8 +603,9 @@ func (l *Login) answerToken(a *http.Response) error {
 	} else if err := l.clean(body, true); err != nil {
 		return err
 	}
-	if d.token == tokenPath && !d.cut && denied(a.StatusCode) { // refused: nothing was given
-		*l.doubt(d) = false
+	if d.token == tokenPath && denied(a.StatusCode) { // nothing was given
+		*l.doubt(d) = d.cut
+		l.held.Refused = l.held.Refused || d.signIn == nil && dead(a.StatusCode, body)
 		_ = l.save() // or the logout says that it does not know
 	}
 	replace(a, body, out)

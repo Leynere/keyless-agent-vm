@@ -21,6 +21,7 @@ The Claude login is the most valuable secret of a sandbox. It is not limited to 
 | Question | Result |
 |---|---|
 | Sign-in | `claude auth login` in the VM prints a link. It is opened elsewhere and the code typed back, so no claude.ai session is left under the CLI's account |
+| The sign-in's link and code (2.1.357 for Windows, on 2026-12-26, offline against a fake server) | The link is `https://claude.ai/oauth/authorize?z-<challenge>`, with no other parameter: the challenge is the S256 one of the `code_verifier` that Claude Code sends later. What is typed back must hold a `#`, or Claude Code refuses it before any call. It sends the part before the `#` as the code, and a `state` of its own, not the one typed. What Anthropic does with a link and a `state` made by the proxy is **not tried** |
 | Secrets in the VM | Placeholders only, in the files and process environments read as root after a session. Claude Code also keeps signed copies of the settings it fetches for the account, which name it and give no access |
 | Renewal | Through the proxy, with no new sign-in, also after a reboot. The old access token is refused at once, so a call already on its way fails and is sent again |
 | Revocation | `claude auth logout` asks Anthropic to revoke the login, through the proxy; the login is refused afterwards (401). The call must say which kind of token it revokes: without it, Anthropic answers 400 and the login stays valid |

@@ -127,7 +127,7 @@ Said plainly, so that nobody counts on it.
 | N11 | Uploads the proxy cannot read, where the config lets them through (`network.unreadable: allow`). Without it, still a binary file under 4 KB sent in base64, unless it is a common archive: keys, signatures and icons look the same. Also a larger one cut in lines unlike those of PEM and MIME: a list of names looks the same. In a `git push`, also a value cut between a folder's name and the names in it |
 | N12 | What the agents send to their providers: the conversation, so what they read, unchecked |
 | N13 | Claude Code's telemetry and error reporting, left on because remote control needs them: the proxy passes only the feature flags, to Anthropic's own host, and refuses the uploads (F2) |
-| N14 | What Claude runs on Anthropic's servers, such as web search: it reaches the internet whatever the sandbox's network (F2) |
+| N14 | What Claude runs on Anthropic's servers, such as web search, and the images and documents that a question gives by their address: it reaches the internet whatever the sandbox's network (F2). The proxy's log says that it was asked for |
 
 **The Claude account**
 
@@ -153,6 +153,8 @@ Said plainly, so that nobody counts on it.
 | N27 | What a file copied out does once I open it |
 | N28 | A secret I put in an agent's setup folder: readable inside. The CLI only refuses the agents' login files |
 | N29 | Transcripts changed by root in the VM before they are collected |
+| N32 | A sandbox's proxy password and port, the same for its whole life since the VM is made with them. If the proxy dies while the VM runs, a program of another account of my machine can take the port: the sandbox cannot start meanwhile, and that program reads and answers its plain HTTP, and reads the password. With it, until the sandbox is destroyed, it can use the sandbox's network, its write identities and its agents' logins through the proxy, but not copy them |
+| N33 | A sign-in to Claude typed inside the VM, as after `/login`: its link and its code are then the VM's, and enough to sign in elsewhere. I only use the link that `create` or `start` gives, outside |
 
 **People**
 
