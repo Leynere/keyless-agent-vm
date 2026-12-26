@@ -22,21 +22,26 @@ type Rule struct {
 	Admit func(*http.Request) error
 	// Body refuses a write for what its body asks, or says it in a few words for the log. It gets the body decompressed, or
 	// nothing where there is none, once the forbidden values were looked for: no setting lets through a body it cannot read.
+	// It can put another body in the request, such as one with the login that the sandbox only names.
 	Body func(r *http.Request, body []byte) (asks string, err error)
 	// Parts is for a request whose body is in another format than text, and nil for any other request. What it gives back
 	// unpacks the body up to a limit, and hands over each content to look for the forbidden values in. One body is unpacked
 	// at a time.
 	Parts func(r *http.Request) Unpack
-	// Answer changes an answer before the sandbox gets it.
+	// Answer changes an answer before the sandbox gets it, or blocks it: the sandbox reads the error, which tells nothing of
+	// my side. It finds in the answer's request the context that Admit and Body left there.
 	Answer func(*http.Response) error
+	// Ended is told that a request that Admit saw is over, whatever its end. A rule that gives a request a context of its own,
+	// so that it goes on when the sandbox leaves, learns it here.
+	Ended func(*http.Request)
 	// Refusal says why a request is refused in the way that its client shows, or gives no status for a page of text. The body
 	// is the one that was held, if any.
 	Refusal func(r *http.Request, body []byte, why string) (status int, kind string, answer []byte)
 	// Services are the names a forbidden value can have next to it in the list, for which it is not looked for here. None for
 	// a service where something can become public.
 	Services []string
-	// Unchecked is for an agent's provider: its requests hold the conversation, and so all that the agent read. They pass as
-	// they come, without a check of their content.
+	// Unchecked is for an agent's provider: its requests hold the conversation, and so all that the agent read. The forbidden
+	// values are not looked for in them. Without a Body, they pass as they come; with one, it is what judges them.
 	Unchecked bool
 	// Plain lets the rule serve plain HTTP and other ports than 443 too: only where no login is added.
 	Plain bool

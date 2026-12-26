@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
@@ -25,7 +26,10 @@ type Lab struct{ *lab }
 func NewLab(t *testing.T, server *httptest.Server, change func(*Config)) Lab {
 	t.Helper()
 	l := newLab(t, func(c *Config) {
-		c.Resolver = fake{"github.com.": {public}, "api.github.com.": {public}}
+		c.Resolver = fake{
+			"github.com.": {public}, "api.github.com.": {public},
+			"api.anthropic.com.": {public}, "platform.claude.com.": {public}, "mcp-proxy.anthropic.com.": {public},
+		}
 		change(c)
 	})
 	pool := x509.NewCertPool()
@@ -50,6 +54,8 @@ func (l Lab) Env() []string {
 func (l Lab) Send(method, to, body string, headers ...string) (int, string) {
 	return l.send(method, to, body, headers...)
 }
+
+func (l Lab) Client() *http.Client { return l.client }
 
 func (l Lab) Log() string { return l.log.String() }
 
