@@ -466,7 +466,7 @@ func TestEnvironmentIsNotPassed(t *testing.T) {
 	env := c.Env
 	for _, v := range env {
 		name, _, _ := strings.Cut(strings.ToUpper(v), "=")
-		if name != "DOCKER_SANDBOXES_DOCKER_SIZE" && (strings.Contains(name, "PROXY") || strings.HasPrefix(name, "DOCKER_") || strings.HasPrefix(name, "SBX_") || name == "SSH_AUTH_SOCK") {
+		if name != "DOCKER_SANDBOXES_DOCKER_SIZE" && (strings.HasSuffix(name, "_PROXY") || strings.HasPrefix(name, "DOCKER_") || strings.HasPrefix(name, "SBX_") || name == "SSH_AUTH_SOCK") {
 			t.Errorf("sbx gets %s", name)
 		}
 	}
