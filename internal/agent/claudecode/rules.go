@@ -11,12 +11,14 @@ import (
 	"maps"
 	"mime"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Leynere/keyless-agent-vm/internal/proxy"
@@ -26,7 +28,7 @@ import (
 func (l *Login) Rules() map[string]*proxy.Rule {
 	all := map[string]*proxy.Rule{
 		apiHost:   {Admit: l.admitAPI, Body: l.judgeAPI, Answer: l.answerAPI, Refusal: refusal, Unchecked: true, LogPath: true},
-		tokenHost: {Admit: l.admitToken, Body: l.judgeToken, Answer: l.answerToken, Ended: ended, Refusal: refusal, LogPath: true},
+		tokenHost: {Admit: l.admitToken, Body: l.judgeToken, Answer: l.answerToken, Ended: l.ended, Refusal: refusal, LogPath: true},
 	}
 	for host, why := range closed {
 		all[host] = &proxy.Rule{Admit: func(*http.Request) error { return errors.New(why) }, Refusal: refusal}
@@ -49,15 +51,20 @@ type doing struct {
 	token  string // on the sign-in's host: the path, for a call that carries or gives the login
 	signIn bool   // one that was opened
 	client string
-	cut    bool   // the answer of a renewal before this one was not seen, or for a sign-in, of a sign-in
-	next   func() // lets the next sign-in or renewal go
+	cut    bool        // the answer of a renewal before this one was not seen, or for a sign-in, of a sign-in
+	noted  bool        // by await, for this one
+	sent   atomic.Bool // it got a connection to Anthropic, which may have received it from then on
+	next   func()      // lets the next sign-in or renewal go
 	end    func()
 }
 
-func ended(r *http.Request) {
+func (l *Login) ended(r *http.Request) {
 	d, err := doingOf(r)
 	if err != nil {
 		return
+	}
+	if d.noted && !d.sent.Load() { // before the next one goes, which makes its own note
+		l.forgo(d)
 	}
 	if d.next != nil {
 		d.next()
@@ -332,6 +339,9 @@ func (l *Login) judgeToken(r *http.Request, body []byte) (string, error) {
 		// It goes to its end, and its answer is kept, whether the sandbox waits for it or not: Anthropic gives a login once, and
 		// the one before no longer works.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Minute)
+		// Go's client tells of the connection before it writes there. It tells of the headers from another goroutine, which can
+		// be too late for ended.
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { d.sent.Store(true) }})
 		*r = *r.WithContext(ctx)
 		d.end = cancel
 	}
@@ -398,7 +408,17 @@ func (l *Login) await(d *doing) error {
 	if err != nil { // nor would its answer be
 		*doubt = d.cut
 	}
+	d.noted = err == nil
 	return err
+}
+
+// forgo takes back the note of await for a request that never left, since Anthropic gave nothing for it. The note of one
+// before it stays.
+func (l *Login) forgo(d *doing) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	*l.doubt(d), d.noted = d.cut, false
+	_ = l.save() // or after a restart, the logout says that it does not know
 }
 
 const maxAnswer = 4 << 20 // bytes of an answer that is read whole
@@ -476,6 +496,7 @@ func (l *Login) answerToken(a *http.Response) error {
 	if err != nil || d.token == "" {
 		return err
 	}
+	d.sent.Store(true) // whatever carried it
 	if d.next != nil {
 		defer d.next() // the sandbox can take its time to read the answer
 	}

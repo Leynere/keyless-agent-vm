@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"slices"
 	"strings"
 	"testing"
@@ -670,10 +671,23 @@ func TestSignInCut(t *testing.T) {
 		return r
 	}
 	b := first()
-	b.rules[tokenHost].Ended(send(b))
+	r := send(b)
+	httptrace.ContextClientTrace(r.Context()).GotConn(httptrace.GotConnInfo{})
+	b.rules[tokenHost].Ended(r)
 	inDoubt("no answer", b, 0)
 	b = first()
-	r := send(b)
+	b.rules[tokenHost].Ended(send(b))
+	sure("one that never left", b)
+	b = first()
+	b.rules[tokenHost].Ended(send(b))
+	passed(t, "a sign-in after one that never left", signIn(b, 200, login(realNew, realNext)))
+	sure("a sign-in after one that never left", b)
+	b = first()
+	signIn(b, 502, "x")
+	b.rules[tokenHost].Ended(send(b))
+	inDoubt("one that never left, after one that was cut", b, 0)
+	b = first()
+	r = send(b)
 	a := &http.Response{StatusCode: 200, Header: http.Header{}, Request: r, Body: cutBody{io.MultiReader(strings.NewReader(login(realNew, realNext)), iotest.ErrReader(io.ErrUnexpectedEOF))}}
 	if err := b.rules[tokenHost].Answer(a); err == nil {
 		t.Error("an answer that was cut passes")
@@ -804,6 +818,28 @@ func TestRenewalCut(t *testing.T) {
 		}
 		if cut(b, 200, login(realNew, realNext)) {
 			t.Errorf("%d: the login before still worked, so none was lost", status)
+		}
+	}
+	for _, before := range []bool{false, true} { // one that never left says nothing of the one before it
+		b := newBox(t)
+		if before {
+			cut(b, 502, "x")
+		}
+		r, _ := http.NewRequestWithContext(t.Context(), "POST", tokens, nil)
+		r.Header.Set("Content-Type", "application/json")
+		if err := b.rules[tokenHost].Admit(r); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.rules[tokenHost].Body(r, []byte(renewal(b.login.held.RefreshGiven[0]))); err != nil || !b.login.held.Cut {
+			t.Fatalf("a renewal is not noted before it leaves (%v)", err)
+		}
+		b.rules[tokenHost].Ended(r)
+		if b.load(); b.login.held.Cut != before {
+			t.Errorf("after a renewal that never left, the doubt is %v and not %v", b.login.held.Cut, before)
+		}
+		refused(t, "an unknown login", b.send("POST", tokens, renewal("x")), "sign it in again")
+		if b.load(); b.login.held.Cut != before {
+			t.Errorf("after a renewal that was refused here, the doubt is %v and not %v", b.login.held.Cut, before)
 		}
 	}
 	b = newBox(t)

@@ -56,6 +56,9 @@ func (a *anthropic) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, `{"error":"invalid_grant"}`)
 			return
 		}
+		if strings.Contains(string(body), "cut") {
+			panic(http.ErrAbortHandler)
+		}
 		if strings.Contains(string(body), "slow") {
 			<-a.next
 			_, _ = fmt.Fprintf(w, `{"access_token":%q}`, claudeLate)
@@ -258,6 +261,70 @@ func TestRenewalGoesOn(t *testing.T) {
 	}
 	close(fake.next)
 	until("the new login is lost", func() bool { b, _ := kept.Load(); return strings.Contains(string(b), claudeLate) })
+}
+
+// The logout is in doubt after a sign-in that Anthropic may have received, and only then.
+func TestSignInThatNeverLeft(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		for what, code := range map[string]string{"no connection": "x", "the sandbox left": "x", "no answer": "cut"} {
+			t.Run(fmt.Sprintf("%s, HTTP/2 %v", what, http2), func(t *testing.T) {
+				fake := &anthropic{}
+				server := httptest.NewUnstartedServer(fake)
+				server.EnableHTTP2 = http2
+				server.StartTLS()
+				t.Cleanup(server.Close)
+				kept := &vault{}
+				login, err := claudecode.New(kept, http.DefaultClient)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, leave := context.WithCancel(t.Context())
+				defer leave()
+				rules, noted := login.Rules(), false
+				rule := rules["platform.claude.com"]
+				judge := rule.Body
+				rule.Body = func(r *http.Request, body []byte) (string, error) {
+					sandbox := r.Context()
+					asks, err := judge(r, body)
+					b, _ := kept.Load()
+					noted = strings.Contains(string(b), `"lost":true`)
+					if what == "the sandbox left" { // between this check and the forwarding
+						leave()
+						<-sandbox.Done()
+					}
+					return asks, err
+				}
+				l := proxy.NewLab(t, server, func(c *proxy.Config) { c.Rules = rules })
+				if what == "no connection" {
+					server.Close()
+				}
+				login.OpenSignIn()
+				r, err := http.NewRequestWithContext(ctx, http.MethodPost, signIn, strings.NewReader(`{"grant_type":"authorization_code","code":"`+code+`"}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Header.Set("Content-Type", "application/json")
+				if a, err := l.Client().Do(r); err == nil {
+					_ = a.Body.Close()
+					if a.StatusCode != http.StatusBadGateway {
+						t.Errorf("the sandbox gets %d", a.StatusCode)
+					}
+				}
+				err = login.Logout(t.Context()) // it waits for the end of the sign-in
+				if !noted {
+					t.Error("the sign-in is not noted before it leaves")
+				}
+				left, _ := kept.Load()
+				if what == "no answer" {
+					if err == nil || !strings.Contains(err.Error(), "claude.ai") || len(left) == 0 || fake.last() == "" {
+						t.Errorf("the logout says %v", err)
+					}
+				} else if err != nil || len(left) > 0 || fake.last() != "" {
+					t.Errorf("the logout says %v, and Anthropic received %q", err, fake.last())
+				}
+			})
+		}
+	}
 }
 
 // Renewals that wait for each other keep nothing that other requests need.
