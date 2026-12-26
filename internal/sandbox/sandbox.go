@@ -577,15 +577,16 @@ func (m *Manager) keepLog(f *manifest.Manifest) error {
 		return err
 	}
 	folder := m.folder(f, "proxy")
-	if err := os.Mkdir(folder+".part", 0o750); err != nil {
+	part := folder + ".part"
+	if err := os.Mkdir(part, 0o750); err != nil {
 		return err
 	}
 	for _, path := range logs {
-		if err := seal(path, filepath.Join(folder+".part", filepath.Base(path)+".age"), to); err != nil {
-			return errors.Join(err, os.RemoveAll(folder+".part"))
+		if err := seal(path, filepath.Join(part, filepath.Base(path)+".age"), to); err != nil {
+			return errors.Join(err, os.RemoveAll(part))
 		}
 	}
-	return disk.Replace(folder+".part", folder)
+	return disk.Replace(part, folder)
 }
 
 func seal(from, to string, recipients []age.Recipient) error {
