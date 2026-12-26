@@ -739,7 +739,7 @@ Rewritten on 2026-12-26 for Docker Sandboxes ([ADR 0001](adr/0001-runtime.md)) a
 **Merged on 2026-12-25** (pull request 13): the lifecycle's logic, the manifest, `cp`'s checks and the encrypted collection, tested with a stand-in for the runtime. Left: the adapter and the commands.
 
 **Tasks**
-- [ ] Go binary for Windows, macOS and Linux; the Docker Sandboxes adapter, driving `sbx` with its version pinned: SSH forwarding and the skills store off, everything refused by default, one rule for the sandbox's own proxy port, `TEMP` on a short folder of the CLI's account ([ADR 0001](adr/0001-runtime.md)); `create` refuses a config the adapter says it cannot honor.
+- [ ] Go binary for Windows, macOS and Linux; the Docker Sandboxes adapter, driving `sbx` with its version pinned: SSH forwarding and the skills store off, everything refused by default, one rule for the sandbox's own proxy port; `create` refuses a config the adapter says it cannot honor. `TEMP` and `TMP` are pointed to a short folder in the setup of the CLI's account ([ADR 0001](adr/0001-runtime.md)), so that `sbx` commands typed by hand get them too: the adapter passes them on, and neither sets nor checks them.
 - [ ] `create`, `list`, `shell`, `attach`, `stop`, `start`, `rebuild`, `destroy`; the config read from the configs folder only.
 - [ ] The shared folders ([Isolation](#isolation)): configs, inbox, hand-over and quarantine, outside both profiles and off any `PATH`, each with its one-way access rule.
 - [ ] The manifest ([Lifecycle](#lifecycle)): the VM its first entry, each resource written before it is created; `destroy` resumes from it; `list` shows what a failed `destroy` left.

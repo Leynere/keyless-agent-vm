@@ -673,6 +673,17 @@ func TestCreateCutShort(t *testing.T) {
 		}
 	}
 	l := newLab(t)
+	l.fail = "stop"
+	l.onAudit = func() {
+		write(t, filepath.Join(l.Dir, "dev.json.new", "x"), "")
+		for vm := range l.vms {
+			l.vms[vm] = "paused"
+		}
+	}
+	if err := l.Manager.Create(t.Context(), "dev"); err == nil || !strings.Contains(err.Error(), "may still run") {
+		t.Errorf("a state that is not known passes for stopped: %v", err)
+	}
+	l = newLab(t)
 	l.fail = "create"
 	if err := l.Manager.Create(t.Context(), "dev"); err == nil || strings.Contains(err.Error(), "no such VM") {
 		t.Errorf("a VM that was never made: %v", err)
@@ -741,6 +752,10 @@ func TestWorkAfterDestroyBegan(t *testing.T) {
 		if script == unpushed {
 			checks++
 		}
+	}
+	l.vms[vm] = "paused" // it ran since, and nobody can look at it
+	if err := l.Destroy(ctx, "dev", false); err == nil || !strings.Contains(err.Error(), "paused") || l.vms[vm] == "" {
+		t.Errorf("deleted in a state that is not known: %v", err)
 	}
 	l.vms[vm] = runtime.Running // started again, by the runtime or by hand
 	if err := l.Destroy(ctx, "dev", false); err == nil || checks == 0 {
