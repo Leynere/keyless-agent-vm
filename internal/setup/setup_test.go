@@ -133,7 +133,7 @@ func TestAgents(t *testing.T) {
 		if k.f.typed != "" {
 			sum := sha256.Sum256([]byte(k.f.code.Verifier))
 			ours := "https://claude.ai/oauth/authorize?z-" + base64.RawURLEncoding.EncodeToString(sum[:])
-			if k.f.typed != k.f.code.Given+"#given" || k.f.code.Real+"#"+k.f.code.State != good || !strings.Contains(asked, ours) || strings.Contains(asked, page) || !slices.Contains(k.f.calls, "close") {
+			if k.f.typed != k.f.code.Typed() || k.f.code.Real+"#"+k.f.code.State != good || !strings.Contains(asked, ours) || strings.Contains(asked, page) || !slices.Contains(k.f.calls, "close") {
 				t.Errorf("%s: %q, %q, %q", k.name, k.f.typed, asked, k.f.calls)
 			}
 			if !strings.Contains(k.f.calls[len(k.f.calls)-map[bool]int{true: 2, false: 3}[k.fails]], "kill-session") {

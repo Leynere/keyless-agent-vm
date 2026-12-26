@@ -260,7 +260,7 @@ func TestSignInScripts(t *testing.T) {
 	often = 50 * time.Millisecond
 	code := Code{Given: "given-$HOME-it-gives", Real: "real"}
 	err := SignIn(t.Context(), run, code)
-	if b, _ := os.ReadFile(filepath.Join(dir, "code")); err != nil || string(b) != "given-$HOME-it-gives#given\n" {
+	if b, _ := os.ReadFile(filepath.Join(dir, "code")); err != nil || string(b) != code.Typed()+"\n" {
 		t.Errorf("%v, code %q", err, b)
 	}
 	flag := func(name string) {

@@ -152,7 +152,7 @@ func TestManager(t *testing.T) {
 	if !strings.HasPrefix(m.Dir, own) || !slices.Equal(m.Transcripts, []string{".claude/projects"}) || m.Prepare == nil || m.Agents == nil || m.Warn == nil {
 		t.Errorf("%+v", m)
 	}
-	if p := m.Patience; min(p.Start, p.Check, p.Collect, p.Stop) < time.Minute {
+	if p := m.Patience; min(p.Start, p.Check, p.Collect, p.Stop) < 2*time.Minute {
 		t.Errorf("%+v", p)
 	}
 	for _, kind := range []string{sandbox.ProxyKind, sandbox.ClaudeKind} {

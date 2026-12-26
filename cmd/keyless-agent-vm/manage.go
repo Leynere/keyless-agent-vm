@@ -121,7 +121,7 @@ func manager() (*sandbox.Manager, error) {
 		},
 		Warn: func(text string) { say("warning: " + text) },
 	}
-	m.Patience.Start, m.Patience.Check, m.Patience.Collect, m.Patience.Stop = 3*time.Minute, 3*time.Minute, 10*time.Minute, time.Minute
+	m.Patience.Start, m.Patience.Check, m.Patience.Collect, m.Patience.Stop = 3*time.Minute, 3*time.Minute, 10*time.Minute, 3*time.Minute // a proxy may take 75 s to stop
 	return m, nil
 }
 

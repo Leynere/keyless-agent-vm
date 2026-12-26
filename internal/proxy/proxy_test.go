@@ -1292,8 +1292,8 @@ func TestUpgraded(t *testing.T) {
 			}
 			c.client(client)
 			want := fmt.Sprintf(`"sent_bytes":%d,"status":101,"received_bytes":%d}`, c.sent, c.received)
-			for wait := time.Now().Add(5 * time.Second); !strings.Contains(l.log.String(), want) && time.Now().Before(wait); {
-				time.Sleep(10 * time.Millisecond)
+			for wait := time.Now().Add(5 * time.Second); (!strings.Contains(l.log.String(), want) || len(l.flying) != 0 || len(l.out) != 0) && time.Now().Before(wait); {
+				time.Sleep(10 * time.Millisecond) // its place is given back after the line is written
 			}
 			if out := l.log.String(); !strings.Contains(out, want) {
 				t.Errorf("no %s in the log: %s", want, out)

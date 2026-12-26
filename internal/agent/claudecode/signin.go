@@ -49,7 +49,7 @@ func SignIn(ctx context.Context, run agent.Run, code Code) error {
 	if !asks {
 		return errors.New("claude Code ended without asking for a code")
 	}
-	if err := run.Script(ctx, strings.NewReader(code.Given+"#given"), typeSignIn); err != nil { // it wants something after a #
+	if err := run.Script(ctx, strings.NewReader(code.Typed()), typeSignIn); err != nil {
 		return err
 	}
 	return until(ctx, run, func(string) bool { return false })
