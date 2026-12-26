@@ -217,10 +217,19 @@ func (s *Server) Serve(ctx context.Context, ready func() error) error {
 		err = nil
 	}
 	log.Info("ended")
+	return errors.Join(err, finish(ctx, p, agent, h))
+}
+
+// finish ends the proxy, then its login, then the control socket, whose absence tells a stop that nothing runs anymore.
+func finish(ctx context.Context, p io.Closer, agent signer, h *http.Server) error {
+	err := p.Close()
+	if agent != nil {
+		agent.Finish()
+	}
 	// The answer to the command that asked for the stop goes first.
 	last, end := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer end()
-	return errors.Join(err, p.Close(), h.Shutdown(last))
+	return errors.Join(err, h.Shutdown(last))
 }
 
 // settings gives what the config and the state say of a proxy.
@@ -330,6 +339,7 @@ type signer interface {
 	OpenSignIn(claudecode.Code)
 	CloseSignIn()
 	SignedIn() bool
+	Finish()
 }
 
 // signInTime is how long a sign-in stays open at most.

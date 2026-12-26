@@ -959,6 +959,58 @@ func TestOneAtATime(t *testing.T) {
 }
 
 // Nobody saw the answer of a renewal: the logout cannot say that nothing works anymore, until another renewal shows it.
+// The process that ends waits for the renewal on its way, and starts no other: Anthropic would give a login that nothing keeps.
+func TestFinish(t *testing.T) {
+	b := newBox(t)
+	token := b.rules[tokenHost]
+	post := func(ctx context.Context) *http.Request {
+		r, err := http.NewRequestWithContext(ctx, "POST", tokens, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Content-Type", "application/json")
+		return r
+	}
+	first := post(t.Context())
+	if err := token.Admit(first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := token.Body(first, []byte(renewal(b.login.held.RefreshGiven[0]))); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { b.login.Finish(); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("it does not wait for the renewal")
+	case <-time.After(50 * time.Millisecond):
+	}
+	a := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Request: first, Body: io.NopCloser(strings.NewReader(login(realNew, realNext)))}
+	if err := token.Answer(a); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if !strings.Contains(string(b.store.b), realNext) {
+		t.Error("the new login is not saved")
+	}
+	token.Ended(first)
+	short, end := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer end()
+	if err := token.Admit(post(short)); err == nil {
+		t.Error("a renewal starts after the last one")
+	}
+
+	// One that waited for its turn does not start once the sandbox is cut.
+	b = newBox(t)
+	gone, cut := context.WithCancel(t.Context())
+	cut()
+	for range 50 {
+		if err := b.rules[tokenHost].Admit(post(gone)); err == nil || len(b.login.turn) != 0 {
+			t.Fatalf("it starts: %v, or keeps the turn", err)
+		}
+	}
+}
+
 func TestRenewalCut(t *testing.T) {
 	renew := func(b *box) result { return b.send("POST", tokens, renewal(b.login.held.RefreshGiven[0])) }
 	cut := func(b *box, status int, body string) bool {

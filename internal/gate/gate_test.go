@@ -299,6 +299,7 @@ func (l *login) OpenSignIn(c claudecode.Code) {
 
 func (l *login) CloseSignIn()   { time.Sleep(l.slow); l.add("close ") }
 func (l *login) SignedIn() bool { return l.is("open close ") }
+func (l *login) Finish()        { l.add("finish "); time.Sleep(l.slow); l.add("finished ") }
 
 func (l *login) is(calls string) bool {
 	l.mu.Lock()
@@ -398,6 +399,45 @@ func TestNoFolder(t *testing.T) {
 }
 
 // Something else than a code opens nothing.
+type closer func() error
+
+func (c closer) Close() error { return c() }
+
+// A stop is over once the socket is gone: the login's last renewal comes before, and the sandbox's connections before it.
+func TestFinish(t *testing.T) {
+	agent := &login{slow: 200 * time.Millisecond}
+	l, err := listen(filepath.Join(t.TempDir(), "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &http.Server{ReadHeaderTimeout: time.Second}
+	ended := make(chan error, 1)
+	go func() { ended <- h.Serve(l) }()
+	failed := errors.New("one that the proxy gives")
+	done := make(chan error, 1)
+	go func() {
+		done <- finish(t.Context(), closer(func() error { agent.add("closed "); return failed }), agent, h)
+	}()
+	until(t, "the wait", func() bool { return agent.is("closed finish ") })
+	c, err := (&net.Dialer{}).DialContext(t.Context(), "unix", l.Addr().String())
+	if err != nil {
+		t.Fatal("the socket is gone before the login's end:", err)
+	}
+	_ = c.Close()
+	if err := <-done; !errors.Is(err, failed) || !agent.is("closed finish finished ") {
+		t.Errorf("%v, %q", err, agent.calls)
+	}
+	if err := <-ended; !errors.Is(err, http.ErrServerClosed) {
+		t.Error(err)
+	}
+	if err := finish(t.Context(), closer(func() error { return nil }), nil, &http.Server{ReadHeaderTimeout: time.Second}); err != nil {
+		t.Error("with no agent:", err)
+	}
+	if stopping <= claudecode.AnswerTime+5*time.Second {
+		t.Error("a stop gives up before the renewal")
+	}
+}
+
 func TestSignInWithNoCode(t *testing.T) {
 	agent := &login{}
 	g := controlled(t, t.Context(), agent, time.Minute)
@@ -831,6 +871,32 @@ func TestLogout(t *testing.T) {
 		t.Error("without a vault:", err)
 	}
 	if err := g.Make(vm, "test"); err != nil { // for the cleanup
+		t.Fatal(err)
+	}
+
+	// Its key is gone, and its login is not: it can still work.
+	if v, err = vault.Open(g.Dir, vm); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Put(claudeSecret, []byte(`{"access":"a","refresh":"r","client":"c"}`)); err != nil {
+		t.Fatal(err)
+	}
+	sealed := filepath.Join(g.Dir, vm+"."+claudeSecret)
+	kept, err := os.ReadFile(sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Delete(g.Dir, vm); err != nil { // the key goes with the rest
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sealed, kept, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	anthropic.asked = nil
+	if err := g.Logout(ctx, vm, client); err == nil || !strings.Contains(err.Error(), "claude.ai") || len(anthropic.asked) != 0 {
+		t.Errorf("a login that cannot be read: %v", err)
+	}
+	if err := errors.Join(vault.Delete(g.Dir, vm), g.Make(vm, "test")); err != nil { // for the cleanup
 		t.Fatal(err)
 	}
 }

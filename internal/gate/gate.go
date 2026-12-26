@@ -38,6 +38,9 @@ const Ready = "ready"
 // patience is how long a proxy may take to answer: it looks up my public address first.
 const patience = 30 * time.Second
 
+// stopping is how long a proxy may take to stop: a renewal of the agent's login on its way goes to its end first.
+const stopping = claudecode.AnswerTime + 15*time.Second
+
 // Make makes what the proxy of a VM holds for itself: its port, which stays the same since the runtime opens that one only,
 // its password, and its certificate authority.
 func (g *Gate) Make(vm, name string) error {
@@ -143,7 +146,7 @@ func (g *Gate) Start(ctx context.Context, vm string, c *config.Sandbox) error {
 
 // Stop stops the proxy of a VM, and returns once it answers no more. One that does not run is no error.
 func (g *Gate) Stop(ctx context.Context, vm string) error {
-	ctx, end := context.WithTimeout(ctx, patience)
+	ctx, end := context.WithTimeout(ctx, stopping)
 	defer end()
 	for {
 		err := g.tell(ctx, vm, "/stop")
@@ -179,14 +182,18 @@ func (g *Gate) Delete(ctx context.Context, vm string) error {
 }
 
 // Logout has the agent's login revoked, and forgets it once it is refused. The VM is stopped by then. One that was never
-// signed in, or whose vault is gone, is no error.
+// signed in, or whose vault is gone, is no error. One that the vault still holds with its key gone is: it can still work.
 func (g *Gate) Logout(ctx context.Context, vm string, client *http.Client) error {
 	if err := g.Stop(ctx, vm); err != nil {
 		return err
 	}
 	v, err := vault.Open(g.Dir, vm)
 	if errors.Is(err, vault.ErrNone) {
-		return nil
+		left, err := vault.Holds(g.Dir, vm, claudeSecret)
+		if err == nil && left {
+			err = errors.New("the key of this sandbox's Claude login is gone from the keychain, so it cannot be logged out from here: revoke it on claude.ai, then destroy with --force")
+		}
+		return err
 	}
 	if err != nil {
 		return err

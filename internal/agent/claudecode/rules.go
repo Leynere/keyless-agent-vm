@@ -340,9 +340,24 @@ func (l *Login) admitToken(r *http.Request) error {
 func (l *Login) alone(ctx context.Context) (next func(), err error) {
 	select {
 	case l.turn <- struct{}{}:
-		return sync.OnceFunc(func() { <-l.turn }), nil
+		if ctx.Err() == nil {
+			return sync.OnceFunc(func() { <-l.turn }), nil
+		}
+		<-l.turn // the sandbox left while it waited: nothing starts for it anymore
 	case <-ctx.Done():
-		return nil, errors.New("another sign-in or renewal of the Claude login is on its way")
+	}
+	return nil, errors.New("another sign-in or renewal of the Claude login is on its way")
+}
+
+// AnswerTime is how long Anthropic may take to answer a sign-in or a renewal.
+const AnswerTime = time.Minute
+
+// Finish waits for the sign-in or the renewal on its way, whose answer is then saved, and lets no other one go. The process
+// that holds the login must not end before: Anthropic gives a login once.
+func (l *Login) Finish() {
+	select {
+	case l.turn <- struct{}{}:
+	case <-time.After(AnswerTime + 5*time.Second): // it is not to happen, and a proxy has to stop
 	}
 }
 
@@ -365,7 +380,7 @@ func (l *Login) judgeToken(r *http.Request, body []byte) (string, error) {
 	if d.token == tokenPath {
 		// It goes to its end, and its answer is kept, whether the sandbox waits for it or not: Anthropic gives a login once, and
 		// the one before no longer works.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Minute)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), AnswerTime)
 		// Go's client tells of the connection before it writes there. It tells of the headers from another goroutine, which can
 		// be too late for ended.
 		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { d.sent.Store(true) }})

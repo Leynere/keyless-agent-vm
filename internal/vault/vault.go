@@ -97,6 +97,18 @@ func open(dir, id string, key []byte) (*Vault, error) {
 
 func (v *Vault) path(secret string) string { return filepath.Join(v.dir, v.id+"."+secret) }
 
+// Holds says whether the file of a secret is there, also when the key that opens it is gone.
+func Holds(dir, id, secret string) (bool, error) {
+	if err := errors.Join(check("vault", id), check("secret", secret)); err != nil {
+		return false, err
+	}
+	_, err := os.Lstat(filepath.Join(dir, id+"."+secret))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // about ties a sealed file to its sandbox and its name: one put in the place of another does not open.
 func (v *Vault) about(secret string) []byte { return []byte(v.id + "." + secret) }
 
