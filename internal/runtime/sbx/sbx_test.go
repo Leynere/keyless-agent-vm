@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -275,6 +276,7 @@ func TestCheckRefuses(t *testing.T) {
 		"a model's provider":  {func(w *world) { w.Settings["model.providers"] = map[string]any{"a": "b"} }, good, "model.providers"},
 		"sbx failing":         {func(w *world) { w.Fail = "settings" }, good, "it failed"},
 		"no room for Docker":  {nil, sized(1, "1G", "20G"), "resources.disk"},
+		"too much memory":     {nil, sized(1, "9999G", "30G"), "resources.memory"},
 		"too many processors": {nil, sized(goruntime.NumCPU()+1, "1G", "30G"), "resources.cpus"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -289,6 +291,20 @@ func TestCheckRefuses(t *testing.T) {
 				t.Errorf("%v", err)
 			}
 		})
+	}
+}
+
+func TestMemory(t *testing.T) {
+	n, err := memory()
+	if err != nil || n < 1<<30 || n > 1<<44 {
+		t.Fatalf("this machine has %d bytes of memory (%v)", n, err)
+	}
+	r, _ := stand(t)
+	if err := r.Check(t.Context(), sized(1, fmt.Sprintf("%dG", n>>30), "30G")); err != nil {
+		t.Error("all the memory of this machine:", err)
+	}
+	if err := r.Check(t.Context(), sized(1, fmt.Sprintf("%dG", n>>30+1), "30G")); err == nil || !strings.Contains(err.Error(), "resources.memory") {
+		t.Error("more than this machine has:", err)
 	}
 }
 

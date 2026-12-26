@@ -99,6 +99,13 @@ func (r *Runtime) Check(ctx context.Context, c *config.Sandbox) error {
 	if c.Resources.CPUs > goruntime.NumCPU() {
 		return fmt.Errorf("resources.cpus: this machine has %d", goruntime.NumCPU())
 	}
+	have, err := memory()
+	if err != nil {
+		return err
+	}
+	if n, err := strconv.ParseUint(strings.TrimSuffix(c.Resources.Memory, "G"), 10, 32); err != nil || n > have>>30 {
+		return fmt.Errorf("resources.memory: this machine has %dG", have>>30)
+	}
 	if _, err := dockerDisk(c); err != nil {
 		return err
 	}
