@@ -71,7 +71,7 @@ func (m *Manager) abandon(ctx context.Context, vm string) error {
 	if err == nil {
 		return nil
 	}
-	if states, unknown := m.Runtime.States(ctx); unknown == nil && states[vm] != runtime.Running {
+	if states, unknown := m.Runtime.States(ctx); unknown == nil && (states[vm] == "" || states[vm] == runtime.Stopped) {
 		return nil // there was nothing to stop
 	}
 	return fmt.Errorf("the VM may still run: %w", err)
@@ -327,11 +327,13 @@ func (m *Manager) leave(ctx context.Context, f *manifest.Manifest, force bool) (
 		if f.Collected {
 			return nil
 		}
-	default:
+	case "":
 		if f.Collected {
 			return nil
 		}
 		return errors.New("the VM is gone, and its transcripts with it")
+	default: // it may have run since its last look
+		return fmt.Errorf("the VM is %q, which this version of the CLI does not know: nobody can look at what it holds", states[f.VM()])
 	}
 	defer func() {
 		if err != nil { // also when the command was interrupted

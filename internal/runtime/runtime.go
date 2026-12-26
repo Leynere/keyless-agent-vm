@@ -10,7 +10,8 @@ import (
 // State is what a VM is doing.
 type State string
 
-// The states of a VM. One that a runtime does not know is absent from States.
+// The states of a VM that the core knows. A runtime gives any other one as it says it, and only a VM that does not exist is
+// absent from States.
 const (
 	Running State = "running"
 	Stopped State = "stopped"
