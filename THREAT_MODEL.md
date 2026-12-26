@@ -6,7 +6,7 @@ What a sandbox protects, against what, and what it does not. It is written befor
 - **Seen in F2**: the same, with Claude Code's login confined, from 2026-12-23 to 2026-12-26 ([ADR 0002](docs/adr/0002-agents.md)).
 - **Seen in F3**: the same, with the bot's GitHub token, on 2026-12-26 ([ADR 0003](docs/adr/0003-github-identity.md)).
 - **In place**: a setting, an account or a check that already works, on GitHub or on my machine.
-- **M1 to M8, F4, F5, I1 to I3**: comes with that entry of the [plan](docs/plan.md).
+- **M1 to M9, F4, F5, I1 to I3**: comes with that entry of the [plan](docs/plan.md).
 
 The reasons behind each control are in the plan's [Design](docs/plan.md#design). This page is updated when a control is built, measured or found wanting.
 
@@ -114,7 +114,7 @@ Said plainly, so that nobody counts on it.
 | N3 | What the bot pushes to a public repo or to its fork is public at once, before any review |
 | N4 | Data let out through a write identity, wherever what it writes can be read from outside or runs code with open internet |
 | N5 | A branch the bot pushed can be read by any sandbox that lists that repo, until it is purged |
-| N6 | A private repo's `main` on GitHub Free, which has no rules there: the CLI refuses private repos today. M9 adds those where the bot can only read, from a fork (D16) |
+| N6 | A private repo's `main` on GitHub Free, which has no rules there: the CLI refuses private repos today. M9 adds those of an organization where the bot can only read, from a fork (D16) |
 | N7 | Without the `workflow` scope, local actions and the scripts that workflows call can still be changed. So no secret is within reach of a pull request, and where the bot is a collaborator, its runs are a way out |
 
 **Ways out of the restricted network**
