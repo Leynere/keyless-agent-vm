@@ -109,6 +109,13 @@ func field(t *testing.T, body, name string) string {
 	return value
 }
 
+// opened opens a sign-in with the owner's code, and gives what the sandbox sends for it.
+func opened(login *claudecode.Login, code string) string {
+	c, _ := claudecode.ReadCode(code+"#the-real-state", "the-verifier")
+	login.OpenSignIn(c)
+	return `{"grant_type":"authorization_code","client_id":"c","code":"` + c.Given + `"}`
+}
+
 // Through the whole proxy: a sign-in, then what a sandbox does with it.
 func TestClaudeLogin(t *testing.T) {
 	fake := &anthropic{next: make(chan struct{})}
@@ -124,16 +131,14 @@ func TestClaudeLogin(t *testing.T) {
 	const api = "https://api.anthropic.com"
 	json := []string{"Content-Type", "application/json"}
 
-	code := func(c string) string { return `{"grant_type":"authorization_code","client_id":"c","code":"` + c + `"}` }
-	if status, body := l.Send("POST", signIn, code("x"), json...); status != 403 || !strings.Contains(body, "no sign-in is open") {
+	if status, body := l.Send("POST", signIn, `{"grant_type":"authorization_code","client_id":"c","code":"x"}`, json...); status != 403 || !strings.Contains(body, "no sign-in is open") {
 		t.Fatalf("a sign-in that nobody opened: %d %s", status, body)
 	}
-	login.OpenSignIn()
-	if status, _ := l.Send("POST", signIn, code("wrong"), json...); status != 400 {
+	if status, _ := l.Send("POST", signIn, opened(login, "the-wrong-code"), json...); status != 400 {
 		t.Fatalf("a wrong code: %d", status)
 	}
-	status, body := l.Send("POST", signIn, code("x"), json...)
-	if status != 200 || strings.Contains(body, claudeLogin) || strings.Contains(body, claudeRenew) {
+	status, body := l.Send("POST", signIn, opened(login, "the-real-code"), json...)
+	if status != 200 || !strings.Contains(fake.last(), "the-real-code") || strings.Contains(body, claudeLogin) || strings.Contains(body, claudeRenew) {
 		t.Fatalf("a sign-in: %d %s", status, body)
 	}
 	bearer := []string{"Authorization", "Bearer " + field(t, body, "access_token")}
@@ -223,9 +228,8 @@ func TestRenewalGoesOn(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := proxy.NewLab(t, server, func(c *proxy.Config) { c.Rules = login.Rules() })
-	login.OpenSignIn()
-	_, body := l.Send("POST", signIn, `{"grant_type":"authorization_code","code":"x"}`, "Content-Type", "application/json")
-	renew := `{"grant_type":"refresh_token","client_id":"slow","refresh_token":"` + field(t, body, "refresh_token") + `"}`
+	_, body := l.Send("POST", signIn, opened(login, "the-real-code"), "Content-Type", "application/json")
+	renew := `{"grant_type":"refresh_token","scope":"slow","refresh_token":"` + field(t, body, "refresh_token") + `"}`
 	ctx, leave := context.WithCancel(t.Context())
 	defer leave()
 	left := make(chan error, 1)
@@ -266,7 +270,7 @@ func TestRenewalGoesOn(t *testing.T) {
 // The logout is in doubt after a sign-in that Anthropic may have received, and only then.
 func TestSignInThatNeverLeft(t *testing.T) {
 	for _, http2 := range []bool{false, true} {
-		for what, code := range map[string]string{"no connection": "x", "the sandbox left": "x", "no answer": "cut"} {
+		for what, code := range map[string]string{"no connection": "the-real-code", "the sandbox left": "the-real-code", "no answer": "the-cut-code"} {
 			t.Run(fmt.Sprintf("%s, HTTP/2 %v", what, http2), func(t *testing.T) {
 				fake := &anthropic{}
 				server := httptest.NewUnstartedServer(fake)
@@ -298,8 +302,7 @@ func TestSignInThatNeverLeft(t *testing.T) {
 				if what == "no connection" {
 					server.Close()
 				}
-				login.OpenSignIn()
-				r, err := http.NewRequestWithContext(ctx, http.MethodPost, signIn, strings.NewReader(`{"grant_type":"authorization_code","code":"`+code+`"}`))
+				r, err := http.NewRequestWithContext(ctx, http.MethodPost, signIn, strings.NewReader(opened(login, code)))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -337,9 +340,8 @@ func TestRenewalsWaiting(t *testing.T) {
 	}
 	l := proxy.NewLab(t, server, func(c *proxy.Config) { c.Rules = login.Rules() })
 	json := []string{"Content-Type", "application/json"}
-	login.OpenSignIn()
-	_, body := l.Send("POST", signIn, `{"grant_type":"authorization_code","code":"x"}`, json...)
-	renew := `{"grant_type":"refresh_token","client_id":"slow","refresh_token":"` + field(t, body, "refresh_token") + `"}`
+	_, body := l.Send("POST", signIn, opened(login, "the-real-code"), json...)
+	renew := `{"grant_type":"refresh_token","scope":"slow","refresh_token":"` + field(t, body, "refresh_token") + `"}`
 	var all sync.WaitGroup
 	const renewals = 20
 	for range renewals {
@@ -390,7 +392,7 @@ func TestForbiddenValueInSignIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	login.OpenSignIn()
+	opened(login, "the-real-code")
 	l := proxy.NewLab(t, server, func(c *proxy.Config) { c.Rules = login.Rules() })
 	if status, _ := l.Send("POST", signIn, `{"grant_type":"authorization_code","code":"`+proxy.Value+`"}`, "Content-Type", "application/json"); status != 403 {
 		t.Errorf("a value in a sign-in: %d", status)

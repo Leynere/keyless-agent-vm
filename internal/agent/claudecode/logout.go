@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"regexp"
-	"strings"
 )
 
 // Logout has Anthropic revoke the login and those before it, checks that they are refused, and only then forgets them. For
@@ -43,7 +42,7 @@ func (l *Login) Logout(ctx context.Context) error {
 	if err := l.store.Delete(); err != nil {
 		return err
 	}
-	l.held, l.open = secrets{}, false
+	l.held, l.open = secrets{}, nil
 	return nil
 }
 
@@ -109,7 +108,7 @@ func (l *Login) revoke(ctx context.Context, g *grant) error {
 
 // dead says whether an answer to a renewal means that the login no longer works.
 func dead(status int, body []byte) bool {
-	return denied(status) && strings.Contains(string(body), "invalid_grant")
+	return denied(status) && reason(body) == " invalid_grant"
 }
 
 // renew asks for another login, and keeps it when there is one. As for the sandbox's renewals, the store knows of it before

@@ -2,6 +2,7 @@ package claudecode
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
@@ -506,12 +507,54 @@ func TestRemoteSecretsStayOut(t *testing.T) {
 // Only the work's own session becomes the sandbox's, not another one that its answer speaks of.
 func TestSessionOfAWork(t *testing.T) {
 	b := newBox(t)
-	b.says(200, `{"id":"session_01outside","parent":{"id":"cse_01parent"},"data":{"type":"session","id":"session_01inside"}}`)
+	b.says(200, `{"id":"session_01outside","parent":{"id":"cse_01parent"},"data":{"type":"session","id":"session_01inside","parent":{"id":"cse_01below"}}}`)
 	passed(t, "a work", b.send("GET", api+"/v1/environments/"+myEnv+"/work/poll", "", b.key()...))
 	b.answer = nil
 	passed(t, "its session", b.send("GET", api+sessions+"/cse_01inside", "", b.mine()...))
-	for _, other := range []string{"session_01outside", "cse_01parent"} {
+	for _, other := range []string{"session_01outside", "cse_01parent", "cse_01below"} {
 		refused(t, other, b.send("GET", api+sessions+"/"+other, "", b.mine()...), "session is not one")
+	}
+	for made, answer := range map[string]string{"cse_01a": `{"session":{"id":"cse_01a","parent":{"id":"cse_01below"}},"others":[{"id":"cse_01below"}]}`, "cse_01b": `{"id":"cse_01b","parent":{"id":"cse_01below"}}`} {
+		b.says(200, answer)
+		passed(t, "a new session", b.send("POST", api+sessions, `{"bridge":{"environment_id":"`+myEnv+`"}}`, b.mine()...))
+		passed(t, "its read", b.send("GET", api+sessions+"/"+made, "", b.mine()...))
+		refused(t, "its parent", b.send("GET", api+sessions+"/cse_01below", "", b.mine()...), "session is not one")
+	}
+}
+
+// Two trusted devices at one time would each get a placeholder, and only one of them would work.
+func TestOneDeviceAtATime(t *testing.T) {
+	b := newBox(t)
+	first := httptest.NewRequestWithContext(t.Context(), "POST", api+devices, nil)
+	if err := b.rules[apiHost].Admit(first); err != nil {
+		t.Fatal(err)
+	}
+	refused(t, "a second one", b.send("POST", api+devices, "{}", b.mine()...), "already")
+	passed(t, "another call", b.send("GET", api+"/api/oauth/profile", "", b.mine()...))
+	refused(t, "a third one", b.send("POST", api+devices, "{}", b.mine()...), "already") // the end of a refused one frees nothing
+	b.rules[apiHost].Ended(first)
+	b.says(200, `{"device_token":"`+realDev+`"}`)
+	passed(t, "once the first one failed", b.send("POST", api+devices, "{}", b.mine()...))
+	if b.login.held.Device.Real != realDev {
+		t.Error("the device is not kept")
+	}
+}
+
+func TestAddressForAnthropic(t *testing.T) {
+	b := newBox(t)
+	const source, says = `{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}`, "an address for Anthropic to read"
+	for body, want := range map[string]string{
+		`{"messages":[{"role":"user","content":[` + source + `]}]}`:                                                                             says,
+		`{"messages":[{"role":"user","content":[{"type":"tool_result","content":[` + strings.Replace(source, "image", "document", 1) + `]}]}]}`: says,
+		`{"system":[` + source + `],"tools":[{"type":"web_search_1"}]}`:                                                                         "Anthropic's tools: web_search; " + says,
+		`{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","data":"aGVsbG8="}},{"type":"text","text":"url"}]}]}`: "",
+		`{"messages":[{"role":"user","content":"https://example.com"}],"system":"x"}`:                                                           "",
+	} {
+		r := b.send("POST", api+"/v1/messages", body, b.mine()...)
+		passed(t, body, r)
+		if r.asks != want {
+			t.Errorf("%s: %q", body, r.asks)
+		}
 	}
 }
 
@@ -556,57 +599,118 @@ func login(access, refresh string) string {
 	return `{"token_type":"Bearer","access_token":"` + access + `","expires_in":28800,"refresh_token":"` + refresh + `","scope":"a b"}`
 }
 
+// opened opens a sign-in, and gives what Claude Code sends for it.
+func (b *box) opened() (string, Code) {
+	b.t.Helper()
+	_, verifier := NewLink()
+	c, ok := ReadCode("the-real-code#the-real-state\n", verifier)
+	if !ok {
+		b.t.Fatal("not a code")
+	}
+	b.login.OpenSignIn(c)
+	return signInOf(c.Given), c
+}
+
+func signInOf(code string) string {
+	return `{"grant_type":"authorization_code","code":"` + code + `","client_id":"the-client","redirect_uri":"https://example.com/cb","code_verifier":"its-own","state":"its-own","scope":"more"}`
+}
+
 func TestSignIn(t *testing.T) {
 	b := &box{t: t, store: &memory{}}
 	b.load()
-	const code = `{"grant_type":"authorization_code","code":"x","client_id":"the-client"}`
-	refused(t, "a sign-in", b.send("POST", tokens, code), "no sign-in is open")
-	b.login.OpenSignIn()
-	b.says(400, invalid)
-	passed(t, "a wrong code", b.send("POST", tokens, code))
+	refused(t, "a sign-in", b.send("POST", tokens, signInOf("x")), "no sign-in is open")
+	b.login.OpenSignIn(Code{Real: "x"})
+	refused(t, "with no code", b.send("POST", tokens, signInOf("")), "no sign-in is open")
+	send, c := b.opened()
+	for _, other := range []string{"x", "", c.Real, c.Given + "x", c.Given[1:]} { // with somebody else's code, it would be on their account
+		refused(t, "another code", b.send("POST", tokens, signInOf(other)), "just gave")
+	}
+	refused(t, "a code that is no text", b.send("POST", tokens, `{"grant_type":"authorization_code","code":["`+c.Given+`"]}`), "just gave")
+	b.says(400, `{"error":"invalid_grant"}`)
+	passed(t, "a wrong code", b.send("POST", tokens, send))
 	if b.login.SignedIn() {
 		t.Error("signed in with a wrong code")
 	}
+	refused(t, "the same code again", b.send("POST", tokens, send), "no sign-in is open")
+
+	send, c = b.opened()
 	b.says(200, login(realLogin, realRenew))
-	r := b.send("POST", tokens, code)
+	r := b.send("POST", tokens, send)
 	passed(t, "a sign-in that is open", r)
 	if !b.login.SignedIn() || strings.Contains(r.answer, realLogin) || strings.Contains(r.answer, realRenew) || !strings.Contains(r.answer, `"expires_in":28800`) {
 		t.Errorf("the sandbox gets %s", r.answer)
 	}
-	refused(t, "a second one", b.send("POST", tokens, code), "no sign-in is open")
-	b.login.OpenSignIn()
-	b.login.CloseSignIn()
-	refused(t, "one after it was closed", b.send("POST", tokens, code), "no sign-in is open")
-
-	b.login.OpenSignIn()
-	b.answer = func(w http.ResponseWriter, _ *http.Request) {
-		b.login.CloseSignIn()
-		_, _ = io.WriteString(w, login(realNew, realNext))
+	if want := `{"client_id":"the-client","code":"the-real-code","code_verifier":"` + c.Verifier + `","grant_type":"authorization_code","redirect_uri":"https://example.com/cb","state":"the-real-state"}`; r.body != want {
+		t.Errorf("sent %s", r.body)
 	}
-	blocked(t, "an answer after it was closed", b.send("POST", tokens, code))
-	b.load()
-	if b.login.held.Access != realLogin || !slices.Equal(b.login.held.Past, []grant{{Access: realNew, Refresh: realNext, Client: "the-client"}}) {
-		t.Error("a login that came too late is used, or is not kept to be revoked")
+	refused(t, "a second one", b.send("POST", tokens, send), "no sign-in is open")
+	send, _ = b.opened()
+	b.login.CloseSignIn()
+	refused(t, "one after it was closed", b.send("POST", tokens, send), "no sign-in is open")
+
+	for what, next := range map[string]func(){"closed": func() { b.login.CloseSignIn() }, "replaced by another": func() { b.opened() }} {
+		b.login.held.Past = nil
+		send, _ = b.opened()
+		b.answer = func(w http.ResponseWriter, _ *http.Request) {
+			next()
+			_, _ = io.WriteString(w, login(realNew, realNext))
+		}
+		blocked(t, "an answer after it was "+what, b.send("POST", tokens, send))
+		b.load()
+		if b.login.held.Access != realLogin || !slices.Equal(b.login.held.Past, []grant{{Access: realNew, Refresh: realNext, Client: "the-client"}}) {
+			t.Errorf("%s: a login that came too late is used, or is not kept to be revoked", what)
+		}
 	}
 
 	// Somebody signs in again: the account may be another one, and the login before is still to revoke.
 	b.login.held.Device = swap{"given", realDev}
-	b.login.OpenSignIn()
+	send, _ = b.opened()
 	b.says(200, login(bearer+"oat01-third", ""))
-	passed(t, "another sign-in", b.send("POST", tokens, code))
+	passed(t, "another sign-in", b.send("POST", tokens, send))
 	b.load()
 	if h := b.login.held; h.Refresh != "" || h.Device.Real != "" || len(h.Past) != 2 || h.Past[1].Refresh != realRenew {
 		t.Errorf("the login before is lost, or mixed with the new one: %+v", h)
 	}
 }
 
+// The owner's code is spent only once Anthropic may have received it.
+func TestCodeThatNeverLeft(t *testing.T) {
+	for what, left := range map[string]bool{"it never left": false, "no answer": true} {
+		b := &box{t: t, store: &memory{}}
+		b.load()
+		asked, _ := b.opened()
+		b.store.broken = true
+		refused(t, "a note that is not saved", b.send("POST", tokens, asked), "")
+		b.store.broken = false
+
+		r := httptest.NewRequestWithContext(t.Context(), "POST", tokens, nil)
+		r.Header.Set("Content-Type", "application/json")
+		if err := b.rules[tokenHost].Admit(r); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.rules[tokenHost].Body(r, []byte(asked)); err != nil {
+			t.Fatalf("after a note that was not saved: %v", err)
+		}
+		if left {
+			httptrace.ContextClientTrace(r.Context()).GotConn(httptrace.GotConnInfo{})
+		}
+		b.rules[tokenHost].Ended(r)
+		b.says(200, login(realLogin, realRenew))
+		again := b.send("POST", tokens, asked)
+		if left {
+			refused(t, what, again, "no sign-in is open")
+		} else {
+			passed(t, what, again)
+		}
+	}
+}
+
 // Nobody saw the answer of a sign-in: the logout revokes what is held, and never says that nothing works anymore.
 func TestSignInCut(t *testing.T) {
-	const code = `{"grant_type":"authorization_code","code":"x","client_id":"the-client"}`
 	signIn := func(b *box, status int, body string) result {
-		b.login.OpenSignIn()
+		asked, _ := b.opened()
 		b.says(status, body)
-		return b.send("POST", tokens, code)
+		return b.send("POST", tokens, asked)
 	}
 	logout := func(b *box) (revoked int, err error) {
 		b.login.client = &http.Client{Transport: wire(func(r *http.Request) (int, string) {
@@ -659,13 +763,13 @@ func TestSignInCut(t *testing.T) {
 
 	send := func(b *box) *http.Request { // it leaves, and nothing comes back yet
 		t.Helper()
-		b.login.OpenSignIn()
+		asked, _ := b.opened()
 		r, _ := http.NewRequestWithContext(t.Context(), "POST", tokens, nil)
 		r.Header.Set("Content-Type", "application/json")
 		if err := b.rules[tokenHost].Admit(r); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := b.rules[tokenHost].Body(r, []byte(code)); err != nil {
+		if _, err := b.rules[tokenHost].Body(r, []byte(asked)); err != nil {
 			t.Fatal(err)
 		}
 		return r
@@ -698,12 +802,12 @@ func TestSignInCut(t *testing.T) {
 	unsaved := func() *box {
 		t.Helper()
 		b := first()
-		b.login.OpenSignIn()
+		asked, _ := b.opened()
 		b.answer = func(w http.ResponseWriter, _ *http.Request) {
 			b.store.broken = true
 			_, _ = io.WriteString(w, login(realNew, realNext))
 		}
-		blocked(t, "a login that is not saved", b.send("POST", tokens, code))
+		blocked(t, "a login that is not saved", b.send("POST", tokens, asked))
 		b.store.broken = false
 		return b
 	}
@@ -731,6 +835,72 @@ func TestSignInCut(t *testing.T) {
 	b.store.broken = true
 	if refused(t, "one that could not be noted", signIn(b, 200, login(realNew, realNext)), "saved"); len(b.got) > 0 || b.login.held.Lost {
 		t.Error("the code is sent with nowhere to keep its login")
+	}
+}
+
+// A login that Anthropic no longer renews is asked for again.
+func TestRefusedLogin(t *testing.T) {
+	b := newBox(t)
+	renew := func(status int, body string) bool {
+		t.Helper()
+		b.says(status, body)
+		b.send("POST", tokens, renewal(b.login.held.RefreshGiven[0]))
+		b.load()
+		return b.login.SignedIn()
+	}
+	for status, body := range map[int]string{503: `{"error":"invalid_grant"}`, 429: "{}", 400: `{"error":"invalid_request"}`, 401: `{"error":"invalid_client","client_id":"invalid_grant"}`} {
+		if !renew(status, body) {
+			t.Errorf("%d %s: the login passes for refused", status, body)
+		}
+	}
+	wrong, _ := b.opened()
+	b.says(400, invalid)
+	if passed(t, "a wrong code", b.send("POST", tokens, wrong)); !b.login.SignedIn() {
+		t.Error("a wrong code makes the login before pass for refused")
+	}
+	if renew(400, `{"error":"invalid_grant"}`) || renew(429, "{}") {
+		t.Error("a login that was refused passes for good")
+	}
+	if !renew(200, login(realLogin, realRenew)) || renew(400, `{"error":"invalid_grant"}`) {
+		t.Error("a login that was renewed after all passes for refused")
+	}
+
+	// It says nothing of a renewal before it whose answer was lost: that one may have given another login.
+	b.login.held.Cut = true
+	if renew(400, `{"error":"invalid_grant"}`); !b.login.held.Cut {
+		t.Error("a login that nobody saw is forgotten")
+	}
+	b.login.held.Client = "its own"
+	if r := b.send("POST", tokens, renewal(b.login.held.RefreshGiven[0])); !strings.Contains(r.body, `"client_id":"its own"`) {
+		t.Errorf("a renewal in the name of another program: %s", r.body)
+	}
+	send, _ := b.opened()
+	b.says(200, login(realNew, realNext))
+	passed(t, "a new sign-in", b.send("POST", tokens, send))
+	if b.load(); !b.login.SignedIn() || len(b.login.held.Past) != 1 {
+		t.Error("the new login passes for refused, or the one before is forgotten")
+	}
+}
+
+func TestReadCode(t *testing.T) {
+	link, verifier := NewLink()
+	sum := sha256.Sum256([]byte(verifier))
+	if again, other := NewLink(); link != "https://claude.ai/oauth/authorize?z-"+base64.RawURLEncoding.EncodeToString(sum[:]) || again == link || other == verifier || len(verifier) != 43 {
+		t.Errorf("%s, then %s", link, again)
+	}
+	for text, want := range map[string]bool{
+		"\ufeff the-real-code#the-real-state\r\n": true, "the-real-code": false, "the-real-code#": false, "#the-real-state": false, "a#b": false,
+		"the-real-code#the-real-state more": false, "the-real-code#the-real-state#x": false, "the-real-code\"#the-real-state": false,
+		"https://claude.ai/x#the-real-state": false, "": false, strings.Repeat("a", 501) + "#the-real-state": false,
+	} {
+		c, ok := ReadCode(text, "v")
+		if ok != want || ok && (c.Real != "the-real-code" || c.State != "the-real-state" || c.Verifier != "v" || !strings.HasPrefix(c.Given, mark) || strings.Contains(c.Given, c.Real)) {
+			t.Errorf("%q: %v", text, ok)
+		}
+	}
+	a, _ := ReadCode("the-real-code#the-real-state", "v")
+	if b, _ := ReadCode("the-real-code#the-real-state", "v"); a.Given == b.Given {
+		t.Error("what the sandbox gets can be guessed")
 	}
 }
 
@@ -942,7 +1112,7 @@ func TestSandboxLogout(t *testing.T) {
 	for given, want := range map[string]string{b.login.held.RefreshGiven[0]: realRenew, b.login.held.AccessGiven[0]: realLogin} {
 		r := b.send("POST", to, `{"token":"`+given+`","client_id":"c"}`)
 		passed(t, "its own login", r)
-		if r.body != `{"client_id":"c","token":"`+want+`"}` {
+		if r.body != `{"client_id":"the-client","token":"`+want+`"}` {
 			t.Errorf("sent %s", r.body)
 		}
 	}
