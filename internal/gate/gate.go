@@ -230,6 +230,8 @@ func (g *Gate) Test(ctx context.Context, vm string, send func(url, header string
 		return errors.Join(err, unknown)
 	case s.Stopped:
 		return s.why()
+	case s.Ending:
+		return errEnding
 	case err != nil || !s.Tested:
 		return errors.Join(errors.New("the VM's traffic does not come through its proxy"), err)
 	}
@@ -242,10 +244,15 @@ var ErrStopped = errors.New("the sandbox sent a forbidden value, so its network 
 // Up says why the proxy of a VM lets nothing through, if it does not.
 func (g *Gate) Up(ctx context.Context, vm string) error {
 	s, err := g.status(ctx, vm)
-	if err == nil && s.Stopped {
+	switch {
+	case err != nil:
+		return err
+	case s.Stopped:
 		return s.why()
+	case s.Ending:
+		return errEnding
 	}
-	return err
+	return nil
 }
 
 func (s status) why() error {
@@ -291,6 +298,9 @@ func (g *Gate) status(ctx context.Context, vm string) (s status, err error) {
 func (g *Gate) tell(ctx context.Context, vm, path string) error {
 	return g.ask(ctx, vm, http.MethodPost, path, nil)
 }
+
+// errEnding says that the process is about to end, which can last as long as a renewal of the agent's login.
+var errEnding = errors.New("the proxy of this sandbox is stopping: start the sandbox once it has")
 
 // errAbsent says that the process does not run.
 var errAbsent = errors.New("the proxy of this sandbox does not run: start the sandbox")

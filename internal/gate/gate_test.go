@@ -780,10 +780,38 @@ func TestStoppedInMemoryOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := httptest.NewRecorder()
-	control(t.Context(), p, nil, kept, func() {}, time.Minute).ServeHTTP(a, httptest.NewRequest(http.MethodGet, "/status", nil))
-	if !strings.Contains(a.Body.String(), `"stopped":true`) {
-		t.Error(a.Body)
+	says := func(p *proxy.Proxy, want string) {
+		t.Helper()
+		a := httptest.NewRecorder()
+		control(t.Context(), p, nil, kept, func() {}, time.Minute).ServeHTTP(a, httptest.NewRequest(http.MethodGet, "/status", nil))
+		if !strings.Contains(a.Body.String(), want) {
+			t.Error(a.Body)
+		}
+	}
+	says(p, `"stopped":true,"line":0,"where":"","ending":false`)
+	_ = p.Close()
+	says(p, `"stopped":true,"line":0,"where":"","ending":true`)
+	conf.Stopped = false
+	if p, err = proxy.New(conf); err != nil {
+		t.Fatal(err)
+	}
+	_ = p.Close()
+	says(p, `"stopped":false,"line":0,"where":"","ending":true`)
+}
+
+// A proxy that only ends has seen no forbidden value, and there is nothing to resume.
+func TestUpWhileEnding(t *testing.T) {
+	ctx, end := context.WithCancel(t.Context())
+	g := controlled(t, ctx, &login{}, time.Minute)
+	if err := g.Up(t.Context(), vm); err != nil {
+		t.Error(err)
+	}
+	end()
+	if err := g.Up(t.Context(), vm); !errors.Is(err, errEnding) {
+		t.Errorf("up: %v", err)
+	}
+	if err := g.Test(t.Context(), vm, func(string, string) error { return errors.New("cut") }); !errors.Is(err, errEnding) {
+		t.Errorf("test: %v", err)
 	}
 }
 

@@ -164,7 +164,7 @@ func (p *Proxy) Serve(l net.Listener) error {
 func (p *Proxy) Close() error {
 	p.mu.Lock()
 	p.cut()
-	p.stopped, p.closed = true, true
+	p.closed = true
 	p.mu.Unlock()
 	return errors.Join(p.outer.Close(), p.inner.Close())
 }
@@ -173,7 +173,7 @@ func (p *Proxy) Close() error {
 func (p *Proxy) Resume() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.stopped && !p.closed {
+	if p.stopped && !p.closed { // running stays cut in one that is closed
 		p.stopped = false
 		p.running, p.cut = context.WithCancel(context.Background())
 	}
@@ -181,7 +181,7 @@ func (p *Proxy) Resume() {
 
 func (p *Proxy) stop(f *values.Found) {
 	p.mu.Lock()
-	first := !p.stopped
+	first := !p.stopped && !p.closed
 	p.stopped = true
 	p.cut()
 	p.mu.Unlock()
@@ -195,6 +195,13 @@ func (p *Proxy) Stopped() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.stopped
+}
+
+// Closed says whether Close was called.
+func (p *Proxy) Closed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
 }
 
 // ExpectTest says which value the self-test is about to send, and Tested whether it came.
@@ -231,7 +238,7 @@ func (p *Proxy) begin(ctx context.Context) (context.Context, context.CancelFunc,
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.stopped {
+	if p.stopped || p.closed {
 		<-p.flying
 		return nil, nil, errStopped
 	}

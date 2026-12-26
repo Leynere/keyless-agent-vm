@@ -330,6 +330,7 @@ type status struct {
 	Stopped  bool   `json:"stopped"` // by a forbidden value
 	Line     int    `json:"line"`
 	Where    string `json:"where"`
+	Ending   bool   `json:"ending"` // it lets nothing through anymore, and its socket is soon gone
 	Tested   bool   `json:"tested"`
 	SignedIn bool   `json:"signedIn"`
 }
@@ -349,7 +350,7 @@ const signInTime = 15 * time.Minute
 func control(ctx context.Context, p *proxy.Proxy, agent signer, kept *state, stop func(), signInTime time.Duration) http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
-		s := status{Stopped: p.Stopped(), Tested: p.Tested(), SignedIn: agent != nil && agent.SignedIn()}
+		s := status{Stopped: p.Stopped(), Ending: ctx.Err() != nil || p.Closed(), Tested: p.Tested(), SignedIn: agent != nil && agent.SignedIn()}
 		if s.Stopped {
 			n := kept.read()
 			s.Line, s.Where = n.Line, n.Where

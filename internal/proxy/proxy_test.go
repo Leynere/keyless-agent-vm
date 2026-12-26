@@ -684,6 +684,9 @@ func TestClosedStaysClosed(t *testing.T) {
 	l := newLab(t, nil)
 	_ = l.Close()
 	l.Resume()
+	if l.Stopped() || !l.Closed() {
+		t.Error("a proxy that is closed says that a forbidden value stopped it")
+	}
 	if _, _, err := l.begin(t.Context()); !errors.Is(err, errStopped) {
 		t.Error("Resume opens a closed proxy")
 	}
