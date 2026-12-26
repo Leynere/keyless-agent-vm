@@ -1,6 +1,6 @@
 # ADR 0000: the decisions taken before the code
 
-- **Status**: accepted, from 2026-12-18 to 2026-12-23
+- **Status**: accepted, from 2026-12-18 to 2026-12-26
 - **Decides**: D1 to D15, so that issues and pull requests can cite them
 
 The full text, with its reasons and dates, is the plan's [Decisions](../plan.md#decisions) table, which stays the reference. This page is its index. A decision that changes gets an ADR of its own, and its line here points to it.

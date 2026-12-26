@@ -27,7 +27,7 @@ The project needs a VM per sandbox, where an agent is root and runs Docker, with
 | **(must)** My proxy as the only way out | Passes: TCP, UDP and ping refused over IPv4 and IPv6, as root, and TCP from privileged containers too; the sandbox's own DNS server gives no answer for an outside name, whatever the record type; nothing gets out while the proxy is stopped |
 | **(must)** Two sandboxes told apart | Passes: each reaches only its own port, also after a daemon restart and a reboot |
 | **(must)** Nothing else of my side reachable | Passes: other loopback ports, the router and the other sandbox, over TCP and UDP, and file sharing over TCP. The UDP checks were repeated after a daemon restart but not after a reboot, the TCP ones after both. In open mode, `sbx`'s side is this same result; the proxy's refusals in that mode are built and tested in M3 |
-| **(must)** Runs with no session open | Passes: built from one file with no step by hand, ready in 13 s, remote control running with nobody attached and back 13 s after being killed. The resolver with made-up addresses was not part of it: left to M1 |
+| **(must)** Runs with no session open | Passes: built from one file with no step by hand, ready in 13 s, remote control running with nobody attached and back 13 s after being killed. The resolver with made-up addresses was not part of it, and was dropped on 2026-12-26 ([Network](../plan.md#network)) |
 | Lifecycle | Create 4 s, start 0.2 s, stop and remove under a second; state kept across a stop, a daemon restart and a reboot; a terminal; files in; a `tar` stream out |
 | Docker login | Not added to requests from inside: Docker Hub sees an anonymous pull |
 | Terms and telemetry | [Docker's FAQ](https://docs.docker.com/ai/sandboxes/faq/) says the CLI and local sandboxes are free, commercial work included. The software is proprietary, and its public repo's licence file holds only a copyright line. Telemetry covers commands, not prompts or code, and can be turned off |
@@ -73,4 +73,4 @@ Workarounds to keep until fixed upstream:
 
 Not measured: another drive for the sandboxes (no documented setting on Windows), macOS and Linux.
 
-For F2, seen during the trial: remote control puts real secrets in the VM (a trusted device's token, its connection's key and a session token), and a remote session gets MCP servers from Anthropic's side, one of which offers tools to create sessions and triggers on the account.
+For F2, seen during the trial and settled by [ADR 0002](0002-agents.md): remote control puts real secrets in the VM (a trusted device's token, its connection's key and a session token), and a remote session gets MCP servers from Anthropic's side, one of which offers tools to create sessions and triggers on the account.

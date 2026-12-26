@@ -133,7 +133,7 @@ Said plainly, so that nobody counts on it.
 | # | What remains |
 |---|---|
 | N15 | Cloud sessions, my other sessions, and the account's skills and plugins are refused by undocumented paths, which a Claude Code update may change. If they open again, a cloud session is a way out on my subscription, other sessions can be read, and changed skills can run as me where my own sessions share the account |
-| N16 | Claude Code runs with its permission prompts off (F2): nothing asks before an agent deletes its own work or pushes to its own branches. The limits are the VM, its identities and the proxy |
+| N16 | Claude Code runs with its permission prompts off by default (F2): nothing asks before an agent deletes its own work or pushes to its own branches. The limits are the VM, its identities and the proxy |
 | N17 | On an organization's account, its admins set Claude Code's policy, hooks included, in every sandbox |
 | N18 | A break-in on my claude.ai account: every sandbox's sessions, with only its 2FA in the way where trusted devices are not required |
 

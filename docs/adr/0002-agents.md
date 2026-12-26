@@ -12,7 +12,7 @@ The Claude login is the most valuable secret of a sandbox. It is not limited to 
 
 1. **The proxy holds every Claude secret**, the VM only placeholders: the login, and remote control's own secrets (the environment's key, each session's token, the trusted device's token).
 2. **On Anthropic's hosts, the proxy passes a list of calls and refuses the rest.** The list is data of the agent adapter, since these paths are undocumented.
-3. **An environment or a session passes only if Anthropic gave it to this sandbox through its own proxy**, so a sandbox can neither take another's work nor reach my other sessions.
+3. **A remote-control environment (what registers the sandbox with claude.ai) or session passes only if this sandbox's proxy saw Anthropic create it for this sandbox**, so a sandbox can neither take another's work nor reach my other sessions.
 4. **The sandboxes keep the organization account** (D14), since the proxy confines its login; a personal account once that ends.
 5. **Sandboxes run with permission prompts off** (`bypassPermissions`) unless the sandbox's setup folder says otherwise. The agent has full control of its VM, and the limits come from the VM, its identities and the proxy, not from prompts. The price: nothing asks before an agent deletes its own work or pushes to its own branches.
 
@@ -21,7 +21,7 @@ The Claude login is the most valuable secret of a sandbox. It is not limited to 
 | Question | Result |
 |---|---|
 | Sign-in | `claude auth login` in the VM prints a link. It is opened elsewhere and the code typed back, so no claude.ai session is left under the CLI's account |
-| Secrets in the VM | Placeholders only, in the files and process environments read as root after a session. Claude Code also keeps signed copies of the organization's settings, which name the account and give no access |
+| Secrets in the VM | Placeholders only, in the files and process environments read as root after a session. Claude Code also keeps signed copies of the settings it fetches for the account, which name it and give no access |
 | Renewal | Through the proxy, with no new sign-in, also after a reboot. The old access token is refused at once, so a call already on its way fails and is sent again |
 | Revocation | `claude auth logout` asks Anthropic to revoke the login, through the proxy; the login is refused afterwards (401). The call must say which kind of token it revokes: without it, Anthropic answers 400 and the login stays valid |
 | Remote control | Started from outside in `tmux`, with nobody attached. It gives up after about 10 minutes without network. A script that starts it again brought it back 8 to 11 s after an 11-minute loss |
@@ -32,7 +32,7 @@ The Claude login is the most valuable secret of a sandbox. It is not limited to 
 | Tools run on Anthropic's side | Web search works, and the proxy's log shows only that it was used. `advisor` is used by default. A question that names remote MCP servers is refused |
 | Two sandboxes | No Claude state shared on disk. Each reaches only its own proxy port |
 | Messages between sessions | With the managed settings, `ListAgents` and `SendMessage` are not offered to Claude. With the refusals taken off on purpose, a sandbox could list the account's sessions; it sent no message, so a refusal on the receiving side is **not proven** |
-| Settings in force | The managed settings win over the user's, and `/status` names them as the source in force |
+| Settings in force | Where no organization's policy ranks above them, the managed settings win over the user's, and `/status` names them as the source in force |
 | My setup folder | Instructions, settings, a skill, a hook used. MCP servers go into `~/.claude.json`, and connect once the work folder is trusted |
 | Permission modes | Remote control starts in `default` and in `bypassPermissions`, as an agent user with passwordless `sudo`. The modes the app offers were not noted |
 
@@ -47,7 +47,7 @@ The Claude login is the most valuable secret of a sandbox. It is not limited to 
 - **Each sandbox enrolls a trusted device** on the account, no longer listed on claude.ai after the logout.
 - **The managed settings stay a first guard**: they keep the tools out of Claude's sight; the proxy makes the refusal hold.
 
-## Holes the trial found in the test proxy, to keep as tests in M4
+## Holes found and fixed in the test proxy, to keep as tests in M4
 
 - A name given twice in a JSON body, which the proxy and Anthropic could read differently.
 - An id written with `\u` escapes.

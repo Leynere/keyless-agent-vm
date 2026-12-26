@@ -1,6 +1,6 @@
 # keyless-agent-vm
 
-VMs where AI coding agents have full control (root, Docker, any tool they install) while holding no key: every identity's login stays in a proxy outside the VM, which adds it only to requests for its own service (the agent's own login too, where the runtime or the proxy can hold it).
+VMs where AI coding agents have full control (root, Docker, any tool they install) while holding no key: every identity's login stays in a proxy outside the VM, which adds it only to requests for its own service (the agent's own login too).
 
 **Status: early stage, nothing to use yet.** The CLI only checks its config files. The design and the work are in [docs/plan.md](docs/plan.md); its stages are the milestones and its entries the issues.
 
