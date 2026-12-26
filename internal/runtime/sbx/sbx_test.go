@@ -221,6 +221,9 @@ func TestStartRefuses(t *testing.T) {
 		"a working folder":     {inspect("working_dir", "C:/work"), "a folder of my", false},
 		"an MCP server":        {inspect("mcp_servers", []any{"notion"}), "MCP servers of my", false},
 		"any MCP server":       {inspect("mcp_mode", "dynamic"), "MCP servers of my", false},
+		"a kit added since":    {inspect("kits", []any{base, "./mixin"}), "./mixin", false},
+		"no kit":               {inspect("kits", []any{}), "is made from", false},
+		"another image":        {inspect("image_digest", "sha256:0"), "sha256:0", false},
 	} {
 		r, dir := stand(t)
 		change(dir, func(w *world) { w.VMs["not-mine"].Rules = []map[string]any{allow("not-mine", "example.com")} })
@@ -245,7 +248,7 @@ func TestStartLeavesToAuditWhatIsNotTold(t *testing.T) {
 		t.Fatal(err)
 	}
 	change(dir, func(w *world) {
-		w.VMs[vm].More = map[string]any{"host_mounts": "gone", "runtime_mounts": nil, "working_dir": nil, "mcp_servers": "gone", "mcp_mode": "gone", "network": "gone"}
+		w.VMs[vm].More = map[string]any{"host_mounts": "gone", "runtime_mounts": nil, "working_dir": nil, "mcp_servers": "gone", "mcp_mode": "gone", "network": "gone", "kits": "gone", "image_digest": "gone"}
 	})
 	if err := r.Start(t.Context(), vm); err != nil {
 		t.Error(err)
@@ -310,6 +313,10 @@ func TestAuditRefuses(t *testing.T) {
 		"a working folder":               {inspect("working_dir", "C:/work"), "a folder of my"},
 		"an MCP server":                  {inspect("mcp_servers", []any{"notion"}), "MCP servers of my"},
 		"MCP servers added at any time":  {inspect("mcp_mode", "dynamic"), "MCP servers of my"},
+		"a kit added since":              {inspect("kits", []any{base, "./mixin"}), "./mixin"},
+		"another image":                  {inspect("image_digest", "sha256:0"), "sha256:0"},
+		"kits not told":                  {inspect("kits", "gone"), "does not say what"},
+		"the image not told":             {inspect("image_digest", "gone"), "does not say what"},
 		"rules shared with others":       {inspect("network_policy", map[string]any{"scope": "global"}), "of its own"},
 		"another network":                {inspect("network", "c1"), "of its own"},
 		"another VM's answer":            {inspect("name", "c1"), "answers for"},

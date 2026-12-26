@@ -191,10 +191,7 @@ func (r *Runtime) Create(ctx context.Context, vm string, c *config.Sandbox) erro
 	if err != nil {
 		return err
 	}
-	if seen.ImageDigest != digest || !slices.Equal(seen.Kits, []string{base}) {
-		return fmt.Errorf("sbx made the VM from %q and %q, not from %s", seen.ImageDigest, seen.Kits, base)
-	}
-	return nil
+	return seen.whole()
 }
 
 func address(w Way) string { return "localhost:" + strconv.Itoa(w.Port) }
@@ -331,14 +328,28 @@ func (r *Runtime) inspect(ctx context.Context, vm string) (*inspected, error) {
 	return i, nil
 }
 
-// alone refuses a folder or an MCP server of my machine in the VM. What sbx does not say is left to Audit: nobody recorded
-// what it leaves out for a stopped VM.
+// whole is alone, for a VM that runs: sbx must say all that alone looks at.
+func (i *inspected) whole() error {
+	switch {
+	case i.HostMounts == nil || i.RuntimeMounts == nil || i.MCPServers == nil || i.MCPMode == "" || i.WorkingDir == nil:
+		return errors.New("sbx does not say which folders or MCP servers the VM has")
+	case i.Kits == nil || i.ImageDigest == "":
+		return errors.New("sbx does not say what the VM is made from")
+	}
+	return i.alone()
+}
+
+// alone refuses a folder or an MCP server of my machine in the VM, and anything but the pinned base: sbx kit add makes the VM
+// again with one more kit, which brings files, variables and commands. What sbx does not say is left to whole: nobody
+// recorded what it leaves out for a stopped VM.
 func (i *inspected) alone() error {
 	switch {
 	case len(i.HostMounts)+len(i.RuntimeMounts) > 0 || i.WorkingDir != nil && *i.WorkingDir != "":
 		return errors.New("the VM holds a folder of my machine")
 	case i.MCPMode != "" && i.MCPMode != "static" || len(i.MCPServers) > 0:
 		return errors.New("the VM can use MCP servers of my machine")
+	case i.ImageDigest != "" && i.ImageDigest != digest || i.Kits != nil && !slices.Equal(i.Kits, []string{base}):
+		return fmt.Errorf("the VM is made from %q and the kits %q, not from %s alone", i.ImageDigest, i.Kits, base)
 	}
 	return nil
 }
@@ -377,13 +388,13 @@ func (r *Runtime) Audit(ctx context.Context, vm string) error {
 			if err != nil {
 				return err
 			}
-			switch {
-			case i.HostMounts == nil || i.RuntimeMounts == nil || i.MCPServers == nil || i.MCPMode == "" || i.WorkingDir == nil:
-				return errors.New("sbx does not say which folders or MCP servers the VM has")
-			case i.Network != vm || i.NetworkPolicy.Scope != "sandbox":
+			if err := i.whole(); err != nil {
+				return err
+			}
+			if i.Network != vm || i.NetworkPolicy.Scope != "sandbox" {
 				return errors.New("the VM does not have a network and rules of its own")
 			}
-			return i.alone()
+			return nil
 		},
 		func() error {
 			rules, err := r.rules(ctx, "policy", "ls", vm, "--json")
