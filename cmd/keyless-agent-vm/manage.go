@@ -41,6 +41,7 @@ type commands interface {
 const (
 	configsVariable = "KEYLESS_AGENT_VM_CONFIGS"
 	serve           = "serve-proxy" // the command that runs a sandbox's proxy
+	shared          = "run"         // in the CLI's own folder: what a command and the proxies that it starts both read
 )
 
 // settings reads settings.yaml in the configs folder.
@@ -91,10 +92,10 @@ func manager() (*sandbox.Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	g := &gate.Gate{Dir: filepath.Join(dir, "run"), Command: func(vm string) *exec.Cmd {
+	g := &gate.Gate{Dir: filepath.Join(dir, shared), Command: func(vm string) *exec.Cmd {
 		return &exec.Cmd{Path: self, Args: []string{self, serve, vm}, Dir: dir}
 	}}
-	r, err := sbx.New(filepath.Join(dir, "run"), func(vm string) (sbx.Way, error) {
+	r, err := sbx.New(filepath.Join(dir, shared), func(vm string) (sbx.Way, error) {
 		w, err := g.Way(vm)
 		return sbx.Way{Port: w.Port, Password: w.Password}, err
 	})
@@ -152,7 +153,7 @@ func serveProxy(vm string, out io.Writer) error {
 		}
 		ctx, end := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer end()
-		server := &gate.Server{Dir: filepath.Join(dir, "run"), VM: vm, Values: list, Public: gate.Public}
+		server := &gate.Server{Dir: filepath.Join(dir, shared), VM: vm, Values: list, Public: gate.Public}
 		return server.Serve(ctx, func() error {
 			_, err := fmt.Fprintln(out, gate.Ready)
 			return errors.Join(err, os.Stdout.Close()) // so that the command goes on
