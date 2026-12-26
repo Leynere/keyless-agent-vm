@@ -402,7 +402,9 @@ func replace(a *http.Response, before, after []byte) {
 	}
 }
 
-func worked(a *http.Response) bool { return a.StatusCode >= 200 && a.StatusCode < 300 }
+func worked(status int) bool { return status >= 200 && status < 300 }
+
+func denied(status int) bool { return status >= 400 && status < 500 }
 
 func isJSON(a *http.Response) bool {
 	kind, _, err := mime.ParseMediaType(a.Header.Get("Content-Type"))
@@ -427,12 +429,12 @@ func (l *Login) answerAPI(a *http.Response) error {
 	out := body
 	switch {
 	case len(bytes.TrimSpace(body)) == 0:
-	case d.answer == gives && worked(a):
+	case d.answer == gives && worked(a.StatusCode):
 		if out, err = l.keepRemote(body, d.call, a.Request.URL.Path); err != nil {
 			return err
 		}
 	default:
-		if worked(a) && isJSON(a) && each(body, func(string, string) error { return nil }) != nil {
+		if worked(a.StatusCode) && isJSON(a) && each(body, func(string, string) error { return nil }) != nil {
 			return errors.New("this answer of Anthropic's cannot be read")
 		}
 		if err := l.clean(body, d.answer == gives); err != nil {
@@ -459,14 +461,14 @@ func (l *Login) answerToken(a *http.Response) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	out := body
-	if d.token == tokenPath && worked(a) {
+	if d.token == tokenPath && worked(a.StatusCode) {
 		if out, err = l.keepLogin(body, d); err != nil {
 			return err
 		}
 	} else if err := l.clean(body, true); err != nil {
 		return err
 	}
-	if d.token == tokenPath && !d.signIn && !d.cut && a.StatusCode >= 400 && a.StatusCode < 500 { // refused: nothing was given
+	if d.token == tokenPath && !d.signIn && !d.cut && denied(a.StatusCode) { // refused: nothing was given
 		l.held.Cut = false
 		_ = l.save() // or the logout says that it does not know
 	}

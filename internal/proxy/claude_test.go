@@ -86,6 +86,16 @@ func (a *anthropic) last() string {
 	return a.got[len(a.got)-1]
 }
 
+const signIn = "https://platform.claude.com/v1/oauth/token"
+
+func serve(t *testing.T, a *anthropic) *httptest.Server {
+	t.Helper()
+	server := httptest.NewUnstartedServer(a)
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	return server
+}
+
 func field(t *testing.T, body, name string) string {
 	t.Helper()
 	_, rest, ok := strings.Cut(body, `"`+name+`":"`)
@@ -108,7 +118,7 @@ func TestClaudeLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := proxy.NewLab(t, server, func(c *proxy.Config) { c.Rules, c.MaxBody = login.Rules(), 1<<20 })
-	const api, signIn = "https://api.anthropic.com", "https://platform.claude.com/v1/oauth/token"
+	const api = "https://api.anthropic.com"
 	json := []string{"Content-Type", "application/json"}
 
 	code := func(c string) string { return `{"grant_type":"authorization_code","client_id":"c","code":"` + c + `"}` }
@@ -203,16 +213,13 @@ func TestClaudeLogin(t *testing.T) {
 // Anthropic gives a renewed login once: it is kept even when the sandbox has left, and was stopped, before it came.
 func TestRenewalGoesOn(t *testing.T) {
 	fake := &anthropic{next: make(chan struct{})}
-	server := httptest.NewUnstartedServer(fake)
-	server.StartTLS()
-	t.Cleanup(server.Close)
+	server := serve(t, fake)
 	kept := &vault{}
 	login, err := claudecode.New(kept, http.DefaultClient)
 	if err != nil {
 		t.Fatal(err)
 	}
 	l := proxy.NewLab(t, server, func(c *proxy.Config) { c.Rules = login.Rules() })
-	const signIn = "https://platform.claude.com/v1/oauth/token"
 	login.OpenSignIn()
 	_, body := l.Send("POST", signIn, `{"grant_type":"authorization_code","code":"x"}`, "Content-Type", "application/json")
 	renew := `{"grant_type":"refresh_token","client_id":"slow","refresh_token":"` + field(t, body, "refresh_token") + `"}`
@@ -256,15 +263,12 @@ func TestRenewalGoesOn(t *testing.T) {
 // Renewals that wait for each other keep nothing that other requests need.
 func TestRenewalsWaiting(t *testing.T) {
 	fake := &anthropic{next: make(chan struct{})}
-	server := httptest.NewUnstartedServer(fake)
-	server.StartTLS()
-	t.Cleanup(server.Close)
+	server := serve(t, fake)
 	login, err := claudecode.New(&vault{}, http.DefaultClient)
 	if err != nil {
 		t.Fatal(err)
 	}
 	l := proxy.NewLab(t, server, func(c *proxy.Config) { c.Rules = login.Rules() })
-	const signIn = "https://platform.claude.com/v1/oauth/token"
 	json := []string{"Content-Type", "application/json"}
 	login.OpenSignIn()
 	_, body := l.Send("POST", signIn, `{"grant_type":"authorization_code","code":"x"}`, json...)
@@ -298,9 +302,7 @@ func TestRenewalsWaiting(t *testing.T) {
 
 // A rule can give a request its own time: when it is over, nothing says that the sandbox is stopped.
 func TestOwnTime(t *testing.T) {
-	server := httptest.NewUnstartedServer(&anthropic{})
-	server.StartTLS()
-	t.Cleanup(server.Close)
+	server := serve(t, &anthropic{})
 	l := proxy.NewLab(t, server, func(c *proxy.Config) {
 		c.Rules = map[string]*proxy.Rule{"api.anthropic.com": {Admit: func(r *http.Request) error {
 			over, end := context.WithCancel(r.Context())
@@ -316,16 +318,14 @@ func TestOwnTime(t *testing.T) {
 
 // Everything else than a question to the provider is still checked against the forbidden values, its sign-in included.
 func TestForbiddenValueInSignIn(t *testing.T) {
-	server := httptest.NewUnstartedServer(&anthropic{})
-	server.StartTLS()
-	t.Cleanup(server.Close)
+	server := serve(t, &anthropic{})
 	login, err := claudecode.New(&vault{}, http.DefaultClient)
 	if err != nil {
 		t.Fatal(err)
 	}
 	login.OpenSignIn()
 	l := proxy.NewLab(t, server, func(c *proxy.Config) { c.Rules = login.Rules() })
-	if status, _ := l.Send("POST", "https://platform.claude.com/v1/oauth/token", `{"grant_type":"authorization_code","code":"`+proxy.Value+`"}`, "Content-Type", "application/json"); status != 403 {
+	if status, _ := l.Send("POST", signIn, `{"grant_type":"authorization_code","code":"`+proxy.Value+`"}`, "Content-Type", "application/json"); status != 403 {
 		t.Errorf("a value in a sign-in: %d", status)
 	}
 	if l.Stop() == nil {

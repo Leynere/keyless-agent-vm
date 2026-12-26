@@ -145,7 +145,7 @@ func placeholder(value string) string {
 	return start.FindString(value) + mark + "-" + rand.Text()
 }
 
-func last(all []string, most int) []string { return all[max(0, len(all)-most):] }
+func last[T any](all []T, most int) []T { return all[max(0, len(all)-most):] }
 
 // known puts a name at the end of a list, once.
 func known(all []string, name string, most int) []string {
@@ -161,8 +161,7 @@ func (l *Login) give(value string) string {
 		}
 	}
 	s := swap{placeholder(value), value}
-	l.held.Remote = append(l.held.Remote, s)
-	l.held.Remote = l.held.Remote[max(0, len(l.held.Remote)-maxRemote):]
+	l.held.Remote = last(append(l.held.Remote, s), maxRemote)
 	return s.Given
 }
 
@@ -377,11 +376,11 @@ func (l *Login) keepRemote(body []byte, c *call, path string) ([]byte, error) {
 			l.held.Environments = known(l.held.Environments, id, maxEnvironments)
 		}
 	}
-	from := body
-	if strings.HasSuffix(path, "/work/poll") {
+	from, polled := body, strings.HasSuffix(path, "/work/poll")
+	if polled {
 		from = all["data"] // the work itself has an id too
 	}
-	if len(from) > 0 && (path == sessions || strings.HasSuffix(path, "/work/poll")) {
+	if len(from) > 0 && (path == sessions || polled) {
 		err := each(from, func(name, value string) error {
 			if name == "id" && given.MatchString(value) && !strings.HasPrefix(value, "env_") {
 				l.held.Sessions = known(l.held.Sessions, bare(value), maxSessions)

@@ -63,7 +63,7 @@ func (l *Login) revoke(ctx context.Context, g *grant) error {
 		if err != nil {
 			return err
 		}
-		if t[0] == "refresh_token" && status >= 200 && status < 300 {
+		if t[0] == "refresh_token" && worked(status) {
 			g.Revoked = true
 		}
 		if status > said {
@@ -94,8 +94,6 @@ func (l *Login) revoke(ctx context.Context, g *grant) error {
 	switch {
 	case err != nil:
 		return err
-	case status >= 200 && status < 300:
-		return still("a renewal", status)
 	case !dead(status, body):
 		return still("a renewal", status)
 	case g.Cut:
@@ -106,7 +104,7 @@ func (l *Login) revoke(ctx context.Context, g *grant) error {
 
 // dead says whether an answer to a renewal means that the login no longer works.
 func dead(status int, body []byte) bool {
-	return status >= 400 && status < 500 && strings.Contains(string(body), "invalid_grant")
+	return denied(status) && strings.Contains(string(body), "invalid_grant")
 }
 
 // renew asks for another login, and keeps it when there is one. As for the sandbox's renewals, the store knows of it before
@@ -123,9 +121,9 @@ func (l *Login) renew(ctx context.Context, g *grant) (int, []byte, error) {
 		return 0, nil, err
 	}
 	switch {
-	case status >= 400 && status < 500:
+	case denied(status):
 		g.Cut = before
-	case status >= 200 && status < 300: // so it was not revoked, whatever Anthropic said
+	case worked(status): // so it was not revoked, whatever Anthropic said
 		g.Cut, g.Revoked = true, false
 		if all, err := object(body); err == nil && text(all["access_token"]) != "" {
 			g.Access, g.Cut = text(all["access_token"]), false

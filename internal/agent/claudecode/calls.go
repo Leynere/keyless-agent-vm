@@ -132,16 +132,20 @@ func find(method, path string) (c *call, environment, session string) {
 	return nil, "", ""
 }
 
-const instead = "a sandbox's Claude login is only for Claude Code's own work and remote control"
+const (
+	instead    = "a sandbox's Claude login is only for Claude Code's own work and remote control"
+	telemetry  = "telemetry is not sent from a sandbox: Claude Code works without it"
+	connectors = "the account's connectors are not for a sandbox: " + instead
+)
 
 // abouts say what a refused call was for, to whoever reads the refusal. They decide nothing.
 var abouts = []struct {
 	path *regexp.Regexp
 	what string
 }{
-	{regexp.MustCompile(`^/api/event_logging|^/api/claude_code/metrics|/otlp\b`), "telemetry is not sent from a sandbox: Claude Code works without it"},
+	{regexp.MustCompile(`^/api/event_logging|^/api/claude_code/metrics|/otlp\b`), telemetry},
 	{regexp.MustCompile(`^/v2/ccr-sessions|^/api/artifacts/mcp|/mcp$`), "Anthropic's own MCP servers are not for a sandbox: " + instead},
-	{regexp.MustCompile(`mcp_servers|connectors|^/api/directory`), "the account's connectors are not for a sandbox: " + instead},
+	{regexp.MustCompile(`mcp_servers|connectors|^/api/directory`), connectors},
 	{regexp.MustCompile(`^/v1/code/(webhook-)?triggers`), "the account's triggers are not for a sandbox: " + instead},
 	{regexp.MustCompile(`^/v1/(code/sessions|sessions|session_ingress)`), "the account's sessions are not for a sandbox, nor are cloud sessions: work in this one"},
 	{regexp.MustCompile(`^/v1/(code/)?environment`), "the account's environments are not for a sandbox: " + instead},
@@ -162,8 +166,8 @@ func about(path string) string {
 
 // closed are the hosts where Claude Code sends what a sandbox does not: refused whatever the network's mode.
 var closed = map[string]string{
-	"mcp-proxy.anthropic.com":            "the account's connectors are not for a sandbox: " + instead,
-	"http-intake.logs.us5.datadoghq.com": "telemetry is not sent from a sandbox: Claude Code works without it",
+	"mcp-proxy.anthropic.com":            connectors,
+	"http-intake.logs.us5.datadoghq.com": telemetry,
 }
 
 // headers are the ones that pass to Anthropic with those of proxy.KeepHeaders, and prefixes what the others start with. From

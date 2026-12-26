@@ -46,6 +46,9 @@ const (
 	noSes  = "session_01other0000000000000"
 )
 
+// invalid is what Anthropic answers to a renewal of a login that no longer works.
+const invalid = `{"error":"invalid_grant"}`
+
 type memory struct {
 	b      []byte
 	broken bool
@@ -541,7 +544,7 @@ func TestSignIn(t *testing.T) {
 	const code = `{"grant_type":"authorization_code","code":"x","client_id":"the-client"}`
 	refused(t, "a sign-in", b.send("POST", tokens, code), "no sign-in is open")
 	b.login.OpenSignIn()
-	b.says(400, `{"error":"invalid_grant"}`)
+	b.says(400, invalid)
 	passed(t, "a wrong code", b.send("POST", tokens, code))
 	if b.login.SignedIn() {
 		t.Error("signed in with a wrong code")
@@ -635,7 +638,6 @@ func TestOneAtATime(t *testing.T) {
 
 // Nobody saw the answer of a renewal: the logout cannot say that nothing works anymore, until another renewal shows it.
 func TestRenewalCut(t *testing.T) {
-	const invalid = `{"error":"invalid_grant"}`
 	renew := func(b *box) result { return b.send("POST", tokens, renewal(b.login.held.RefreshGiven[0])) }
 	cut := func(b *box, status int, body string) bool {
 		t.Helper()
@@ -984,7 +986,7 @@ func TestLogoutOfAll(t *testing.T) {
 				revoked = append(revoked, token)
 				return status, "{}"
 			case tokens:
-				return 400, `{"error":"invalid_grant"}`
+				return 400, invalid
 			case api + "/v1/models?limit=1":
 				return 401, "{}"
 			}
@@ -1036,7 +1038,7 @@ func TestLogoutInDoubt(t *testing.T) {
 				works = ""
 				return 200, `{"access_token":"newest"}`
 			}
-			return 400, `{"error":"invalid_grant"}`
+			return 400, invalid
 		}
 		return 401, "{}"
 	})}
@@ -1057,7 +1059,6 @@ func TestLogoutInDoubt(t *testing.T) {
 
 // The logout's own renewal can lose a login too, or be cut by the end of the program: the store knows.
 func TestLogoutCut(t *testing.T) {
-	const invalid = `{"error":"invalid_grant"}`
 	b := newBox(t)
 	saved := func() grant {
 		t.Helper()
@@ -1129,7 +1130,6 @@ func TestLogoutCut(t *testing.T) {
 
 // Once Anthropic has said that it revoked the login, the renewal that checks it puts nothing in doubt.
 func TestLogoutChecked(t *testing.T) {
-	const invalid = `{"error":"invalid_grant"}`
 	for _, c := range []struct {
 		what   string
 		status int
@@ -1222,9 +1222,9 @@ func TestLogout(t *testing.T) {
 		body                 string
 		gone                 bool
 	}{
-		"revoked":                      {200, 401, 400, `{"error":"invalid_grant"}`, true},
-		"run again":                    {400, 401, 400, `{"error":"invalid_grant"}`, true},
-		"still valid":                  {200, 200, 400, `{"error":"invalid_grant"}`, false},
+		"revoked":                      {200, 401, 400, invalid, true},
+		"run again":                    {400, 401, 400, invalid, true},
+		"still valid":                  {200, 200, 400, invalid, false},
 		"expired, but can be renewed":  {500, 401, 200, login(realNew, realNext), false},
 		"renewed, with no login given": {500, 401, 200, `x`, false},
 		"a renewal refused for else":   {200, 401, 400, `{"error":"invalid_request"}`, false},
