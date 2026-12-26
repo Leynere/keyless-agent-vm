@@ -196,17 +196,31 @@ func TestCreateRefuses(t *testing.T) {
 	}
 }
 
-// What starts with a VM runs before Audit: a rule added while the VM was stopped is seen first.
+// What starts with a VM runs before Audit: what changed while the VM was stopped is seen first.
 func TestStartRefuses(t *testing.T) {
-	for name, change1 := range map[string]func(*world){
-		"a rule for all": func(w *world) { w.Rules = append(w.Rules, allowAll()) },
-		"another VM's for all": func(w *world) {
+	inspect := func(key string, value any) func(*world) {
+		return func(w *world) { w.VMs[vm].More = map[string]any{key: value} }
+	}
+	for name, c1 := range map[string]struct {
+		change func(*world)
+		says   string
+		check  bool // Check, which knows no VM, refuses it too
+	}{
+		"a rule for all": {func(w *world) { w.Rules = append(w.Rules, allowAll()) }, "opens more", true},
+		"another VM's for all": {func(w *world) {
 			a := allow("not-mine", "example.com")
 			a["applies_to"] = "all"
 			w.VMs["not-mine"].Rules = append(w.VMs["not-mine"].Rules, a)
-		},
-		"one more for the VM": func(w *world) { w.VMs[vm].Rules = append(w.VMs[vm].Rules, allow(vm, "example.com")) },
-		"none for the VM":     func(w *world) { w.VMs[vm].Rules = nil },
+		}, "opens more", true},
+		"one more for the VM":  {func(w *world) { w.VMs[vm].Rules = append(w.VMs[vm].Rules, allow(vm, "example.com")) }, "opens more", false},
+		"none for the VM":      {func(w *world) { w.VMs[vm].Rules = nil }, "no rule for", false},
+		"the SSH agent open":   {func(w *world) { w.Settings["ssh.agentForwardingEnabled"] = true }, "ssh.agentForwardingEnabled", true},
+		"another daemon":       {func(w *world) { w.Server = "v0.58.0" }, "daemon", true},
+		"a folder":             {inspect("host_mounts", []any{map[string]any{"source": "C:/"}}), "a folder of my", false},
+		"a folder added since": {inspect("runtime_mounts", []any{"C:/"}), "a folder of my", false},
+		"a working folder":     {inspect("working_dir", "C:/work"), "a folder of my", false},
+		"an MCP server":        {inspect("mcp_servers", []any{"notion"}), "MCP servers of my", false},
+		"any MCP server":       {inspect("mcp_mode", "dynamic"), "MCP servers of my", false},
 	} {
 		r, dir := stand(t)
 		change(dir, func(w *world) { w.VMs["not-mine"].Rules = []map[string]any{allow("not-mine", "example.com")} })
@@ -214,13 +228,30 @@ func TestStartRefuses(t *testing.T) {
 		if err := errors.Join(r.Create(t.Context(), vm, c), r.Stop(t.Context(), vm), r.Start(t.Context(), vm), r.Stop(t.Context(), vm), r.Check(t.Context(), c)); err != nil {
 			t.Fatal("refused before the change:", err)
 		}
-		change(dir, change1)
-		if err := r.Start(t.Context(), vm); err == nil || loadWorld(dir).VMs[vm].Status != "stopped" {
-			t.Errorf("%s: the VM was started (%v)", name, err)
+		change(dir, c1.change)
+		if err := r.Start(t.Context(), vm); err == nil || !strings.Contains(err.Error(), c1.says) || loadWorld(dir).VMs[vm].Status != "stopped" {
+			t.Errorf("%s: the VM was started, or refused for something else (%v)", name, err)
 		}
-		if err := r.Check(t.Context(), c); (err != nil) != strings.HasSuffix(name, "for all") {
+		if err := r.Check(t.Context(), c); (err != nil) != c1.check {
 			t.Errorf("%s: Check says %v", name, err)
 		}
+	}
+}
+
+// sbx may say less of a stopped VM: Start passes it, and Audit refuses it if sbx still does not say it.
+func TestStartLeavesToAuditWhatIsNotTold(t *testing.T) {
+	r, dir := stand(t)
+	if err := errors.Join(r.Create(t.Context(), vm, sized(1, "1G", "30G")), r.Stop(t.Context(), vm)); err != nil {
+		t.Fatal(err)
+	}
+	change(dir, func(w *world) {
+		w.VMs[vm].More = map[string]any{"host_mounts": "gone", "runtime_mounts": nil, "working_dir": nil, "mcp_servers": "gone", "mcp_mode": "gone", "network": "gone"}
+	})
+	if err := r.Start(t.Context(), vm); err != nil {
+		t.Error(err)
+	}
+	if err := r.Audit(t.Context(), vm); err == nil || !strings.Contains(err.Error(), "does not say") {
+		t.Error(err)
 	}
 }
 
@@ -302,6 +333,7 @@ func TestAuditRefuses(t *testing.T) {
 		"folders added not told":         {inspect("runtime_mounts", nil), "does not say"},
 		"a working folder not told":      {inspect("working_dir", nil), "does not say"},
 		"MCP servers not told":           {inspect("mcp_servers", "gone"), "does not say"},
+		"how MCP servers come not told":  {inspect("mcp_mode", "gone"), "does not say"},
 		"its port refused":               {add(func(a map[string]any) { a["decision"] = "deny" }), "closes the VM's port"},
 		"every port refused":             {add(func(a map[string]any) { a["decision"], a["resources"] = "deny", []any{"localhost"} }), "closes the VM's port"},
 		"nothing refused by default":     {func(w *world) { w.Rules = w.Rules[:2] }, "by default"},

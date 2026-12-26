@@ -227,13 +227,23 @@ func (r *Runtime) environment(vm string, w Way) (string, error) {
 }
 
 // Start starts a VM, and keeps it running with nobody in it. What starts with the VM is hostile and runs before Audit can look
-// at it: its rules are checked first.
+// at it: sbx itself, the VM's rules and what it holds of my machine are checked first.
 func (r *Runtime) Start(ctx context.Context, vm string) error {
 	way, err := r.way(vm)
 	if err != nil {
 		return err
 	}
-	if err := r.closed(ctx, vm, address(way)); err != nil {
+	if err := together(
+		func() error { return r.host(ctx) },
+		func() error { return r.closed(ctx, vm, address(way)) },
+		func() error {
+			i, err := r.inspect(ctx, vm)
+			if err != nil {
+				return err
+			}
+			return i.alone()
+		},
+	); err != nil {
 		return err
 	}
 	_, err = r.call(ctx, nil, "--no-input", "run", "-d", "--name", vm)
@@ -321,6 +331,18 @@ func (r *Runtime) inspect(ctx context.Context, vm string) (*inspected, error) {
 	return i, nil
 }
 
+// alone refuses a folder or an MCP server of my machine in the VM. What sbx does not say is left to Audit: nobody recorded
+// what it leaves out for a stopped VM.
+func (i *inspected) alone() error {
+	switch {
+	case len(i.HostMounts)+len(i.RuntimeMounts) > 0 || i.WorkingDir != nil && *i.WorkingDir != "":
+		return errors.New("the VM holds a folder of my machine")
+	case i.MCPMode != "" && i.MCPMode != "static" || len(i.MCPServers) > 0:
+		return errors.New("the VM can use MCP servers of my machine")
+	}
+	return nil
+}
+
 // rule is all that sbx says of a rule.
 type rule struct {
 	ID           string          `json:"id"`
@@ -356,16 +378,12 @@ func (r *Runtime) Audit(ctx context.Context, vm string) error {
 				return err
 			}
 			switch {
-			case i.HostMounts == nil || i.RuntimeMounts == nil || i.MCPServers == nil || i.WorkingDir == nil:
+			case i.HostMounts == nil || i.RuntimeMounts == nil || i.MCPServers == nil || i.MCPMode == "" || i.WorkingDir == nil:
 				return errors.New("sbx does not say which folders or MCP servers the VM has")
-			case len(i.HostMounts)+len(i.RuntimeMounts) > 0 || *i.WorkingDir != "":
-				return errors.New("the VM holds a folder of my machine")
-			case i.MCPMode != "static" || len(i.MCPServers) > 0:
-				return errors.New("the VM can use MCP servers of my machine")
 			case i.Network != vm || i.NetworkPolicy.Scope != "sandbox":
 				return errors.New("the VM does not have a network and rules of its own")
 			}
-			return nil
+			return i.alone()
 		},
 		func() error {
 			rules, err := r.rules(ctx, "policy", "ls", vm, "--json")
