@@ -2,7 +2,7 @@
 
 VMs where AI coding agents have full control (root, Docker, any tool they install) while holding no key: every identity's login stays in a proxy outside the VM, which adds it only to requests for its own service (the agent's own login too).
 
-**Status: early stage, nothing to use yet.** The CLI only checks its config files. The design and the work are in [docs/plan.md](docs/plan.md); its stages are the milestones and its entries the issues.
+**Status: early stage, nothing to use yet.** The CLI makes, starts and destroys a sandbox with Claude Code in it, and has no release. The design and the work are in [docs/plan.md](docs/plan.md); its stages are the milestones and its entries the issues.
 
 **Built for my own use, shared as is.** No support is promised, and issues or pull requests from others may go unanswered.
 

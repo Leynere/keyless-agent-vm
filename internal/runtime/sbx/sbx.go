@@ -357,7 +357,7 @@ func (i *inspected) whole() error {
 	return i.alone()
 }
 
-// alone refuses a folder or an MCP server of my machine in the VM, and anything but the pinned base: sbx kit add makes the VM
+// alone refuses a folder or an MCP server of my machine in the VM, the network of another one, and anything but the pinned base: sbx kit add makes the VM
 // again with one more kit, which brings files, variables and commands. What sbx does not say is left to whole: nobody
 // recorded what it leaves out for a stopped VM.
 func (i *inspected) alone() error {
@@ -366,6 +366,8 @@ func (i *inspected) alone() error {
 		return errors.New("the VM holds a folder of my machine")
 	case i.MCPMode != "" && i.MCPMode != "static" || len(i.MCPServers) > 0:
 		return errors.New("the VM can use MCP servers of my machine")
+	case i.Network != "" && i.Network != i.Name: // the scope of its rules is left to Audit: nobody recorded it for a stopped VM
+		return errors.New("the VM is on the network of another one")
 	case i.ImageDigest != "" && i.ImageDigest != digest || i.Kits != nil && !slices.Equal(i.Kits, []string{base}):
 		return fmt.Errorf("the VM is made from %q and the kits %q, not from %s alone", i.ImageDigest, i.Kits, base)
 	}

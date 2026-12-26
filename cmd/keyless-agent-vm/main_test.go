@@ -8,6 +8,7 @@ import (
 )
 
 func TestRun(t *testing.T) {
+	t.Setenv(configsVariable, "")
 	good, err := os.ReadFile("../../examples/dev.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +43,9 @@ func TestRun(t *testing.T) {
 		{[]string{"check", wrong}, "", "ageRecipient"},
 		{[]string{"check", filepath.Join(dir, "none.yaml")}, "", "none.yaml"},
 		{[]string{"check"}, "", "usage"},
-		{[]string{"create", "dev"}, "", "usage"},
+		{[]string{"create", "dev"}, "", configsVariable},
+		{[]string{"create"}, "", "usage"},
+		{[]string{serve, "kav-none"}, configsVariable, configsVariable}, // the command that starts it reads its output
 		{nil, "", "usage"},
 	} {
 		var out strings.Builder
