@@ -181,10 +181,7 @@ func TestRealKeychain(t *testing.T) {
 	}
 	const id = "kav-test-of-the-vault"
 	dir := t.TempDir()
-	v, err := New(dir, id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	v := fresh(t, id, dir)
 	defer func() {
 		if err := Delete(dir, id); err != nil {
 			t.Error(err)

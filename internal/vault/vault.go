@@ -35,10 +35,17 @@ type Vault struct {
 // The names make paths, and the ones of the keychain's entries.
 var name = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
 
+func check(what, text string) error {
+	if !name.MatchString(text) {
+		return fmt.Errorf("%q cannot name a %s", text, what)
+	}
+	return nil
+}
+
 // New makes the vault of a sandbox, by the name of its VM, which no other had.
 func New(dir, id string) (*Vault, error) {
-	if !name.MatchString(id) {
-		return nil, fmt.Errorf("%q cannot name a vault", id)
+	if err := check("vault", id); err != nil {
+		return nil, err
 	}
 	switch _, err := keyring.Get(service, id); {
 	case err == nil:
@@ -59,8 +66,8 @@ func New(dir, id string) (*Vault, error) {
 
 // Open opens the vault of a sandbox.
 func Open(dir, id string) (*Vault, error) {
-	if !name.MatchString(id) {
-		return nil, fmt.Errorf("%q cannot name a vault", id)
+	if err := check("vault", id); err != nil {
+		return nil, err
 	}
 	text, err := keyring.Get(service, id)
 	if errors.Is(err, keyring.ErrNotFound) {
@@ -95,8 +102,8 @@ func (v *Vault) about(secret string) []byte { return []byte(v.id + "." + secret)
 
 // Get gives a secret.
 func (v *Vault) Get(secret string) ([]byte, error) {
-	if !name.MatchString(secret) {
-		return nil, fmt.Errorf("%q cannot name a secret", secret)
+	if err := check("secret", secret); err != nil {
+		return nil, err
 	}
 	var b []byte
 	err := disk.Retry(func() (err error) {
@@ -122,8 +129,8 @@ func (v *Vault) Get(secret string) ([]byte, error) {
 
 // Put writes a secret whole or not at all, and returns once it is on the disk. One program at a time writes a secret.
 func (v *Vault) Put(secret string, value []byte) error {
-	if !name.MatchString(secret) {
-		return fmt.Errorf("%q cannot name a secret", secret)
+	if err := check("secret", secret); err != nil {
+		return err
 	}
 	to := v.path(secret)
 	f, err := os.OpenFile(to+".new", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // both names are checked
@@ -141,8 +148,8 @@ func (v *Vault) Put(secret string, value []byte) error {
 
 // Drop deletes a secret. One that is not there is no error.
 func (v *Vault) Drop(secret string) error {
-	if !name.MatchString(secret) {
-		return fmt.Errorf("%q cannot name a secret", secret)
+	if err := check("secret", secret); err != nil {
+		return err
 	}
 	return remove(v.path(secret))
 }
@@ -150,8 +157,8 @@ func (v *Vault) Drop(secret string) error {
 // Delete deletes the vault of a sandbox: its key first, without which the files say nothing. One that does not exist is no
 // error, so that destroy can run twice.
 func Delete(dir, id string) error {
-	if !name.MatchString(id) {
-		return fmt.Errorf("%q cannot name a vault", id)
+	if err := check("vault", id); err != nil {
+		return err
 	}
 	if err := keyring.Delete(service, id); err != nil && !errors.Is(err, keyring.ErrNotFound) {
 		return fmt.Errorf("the keychain did not delete the key: %w", err)

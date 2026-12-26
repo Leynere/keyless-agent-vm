@@ -73,6 +73,8 @@ type orders struct {
 	Identities config.Identities `json:"identities"`
 }
 
+func ordersOf(c *config.Sandbox) orders { return orders{c.Agents, c.Network, c.Identities} }
+
 // rules are those of the config's hosts. An entry of network.write cannot loosen those of an identity or an agent.
 func rules(c orders, claude *claudecode.Login) (map[string]*proxy.Rule, error) {
 	all := map[string]*proxy.Rule{}
@@ -100,7 +102,7 @@ func Check(c *config.Sandbox) error {
 	if c.Agents.ClaudeCode != nil {
 		claude = &claudecode.Login{}
 	}
-	_, err := rules(orders{c.Agents, c.Network, c.Identities}, claude)
+	_, err := rules(ordersOf(c), claude)
 	return err
 }
 

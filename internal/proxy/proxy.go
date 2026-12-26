@@ -241,6 +241,9 @@ func (p *Proxy) begin(ctx context.Context) (context.Context, context.CancelFunc,
 	return both{run, ctx}, sync.OnceFunc(func() { unlink(); cancel(); <-p.flying }), nil
 }
 
+// badHost is logged instead of the error of split, which can hold what was sent.
+const badHost = "a host or a port that cannot be read"
+
 // repeated logs a refusal that costs nothing to whoever is refused: the first one, then a count now and then. A line for each
 // would push out of the log what came before.
 func (p *Proxy) repeated(why string) {
@@ -353,7 +356,7 @@ func (p *Proxy) serveOuter(w http.ResponseWriter, r *http.Request) {
 	}
 	host, port, err := split(r.URL.Host, 80)
 	if err != nil {
-		p.repeated("a host or a port that cannot be read") // not the error, which can hold what was sent
+		p.repeated(badHost)
 		refuse(w, r, http.StatusBadRequest, err)
 		return
 	}
@@ -380,7 +383,7 @@ func split(hostport string, port uint16) (string, uint16, error) {
 func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	host, port, err := split(r.Host, 443)
 	if err != nil {
-		p.repeated("a host or a port that cannot be read") // not the error, which can hold what was sent
+		p.repeated(badHost)
 		refuse(w, r, http.StatusBadRequest, err)
 		return
 	}

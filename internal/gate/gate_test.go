@@ -36,6 +36,11 @@ const (
 	forbidden = "zone-of-tests"
 )
 
+// home is my public address, for the tests.
+var home = netip.AddrFrom4([4]byte{192, 0, 2, 1})
+
+func forbiddenList() (*values.List, error) { return values.Parse(strings.NewReader(forbidden + "\n")) }
+
 var dev = &config.Sandbox{Agents: config.Agents{ClaudeCode: &config.ClaudeCode{}}, Network: config.Network{Mode: "restricted", Unreadable: "refuse"}}
 
 // The test binary is also the process of a proxy.
@@ -49,7 +54,7 @@ func TestMain(m *testing.M) {
 		if err := keyring.Set("keyless-agent-vm", vm, os.Getenv("KAV_KEY")); err != nil {
 			return err
 		}
-		list, err := values.Parse(strings.NewReader(forbidden + "\n"))
+		list, err := forbiddenList()
 		if err != nil {
 			return err
 		}
@@ -62,7 +67,7 @@ func TestMain(m *testing.M) {
 				<-ctx.Done()
 				return nil, ctx.Err()
 			}
-			return []netip.Addr{netip.AddrFrom4([4]byte{192, 0, 2, 1})}, nil
+			return []netip.Addr{home}, nil
 		}}
 		return s.Serve(context.Background(), func() error {
 			_, err := fmt.Println(Ready)
@@ -548,7 +553,7 @@ func serving(t *testing.T, g *Gate, s *Server, ready func() error) <-chan error 
 	if err := v.Put(configSecret, []byte(`{"network":{"mode":"restricted"}}`)); err != nil {
 		t.Fatal(err)
 	}
-	list, err := values.Parse(strings.NewReader(forbidden + "\n"))
+	list, err := forbiddenList()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -559,7 +564,14 @@ func serving(t *testing.T, g *Gate, s *Server, ready func() error) <-chan error 
 }
 
 func TestServeEnds(t *testing.T) {
-	home := []netip.Addr{netip.AddrFrom4([4]byte{192, 0, 2, 1})}
+	found := func(context.Context) ([]netip.Addr, error) { return []netip.Addr{home}, nil }
+	lost := func(looks chan<- struct{}) func(context.Context) ([]netip.Addr, error) { // it says that it looks, and never finds
+		return func(ctx context.Context) ([]netip.Addr, error) {
+			close(looks)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+	}
 	end := func(t *testing.T, ended <-chan error) error {
 		t.Helper()
 		select {
@@ -572,7 +584,6 @@ func TestServeEnds(t *testing.T) {
 	}
 	t.Run("nobody waits for it", func(t *testing.T) {
 		g, gone := made(t), errors.New("gone")
-		found := func(context.Context) ([]netip.Addr, error) { return home, nil }
 		if err := end(t, serving(t, g, &Server{Public: found}, func() error { return gone })); !errors.Is(err, gone) {
 			t.Error(err)
 		}
@@ -583,7 +594,7 @@ func TestServeEnds(t *testing.T) {
 			if err := vault.Delete("", vm); err != nil { // the key only: the files are open here
 				t.Error(err)
 			}
-		}, Public: func(context.Context) ([]netip.Addr, error) { return home, nil }}, func() error { t.Error("ready"); return nil })
+		}, Public: found}, func() error { t.Error("ready"); return nil })
 		if err := end(t, ended); !errors.Is(err, vault.ErrNone) {
 			t.Error(err)
 		}
@@ -592,11 +603,7 @@ func TestServeEnds(t *testing.T) {
 		g, looks := made(t), make(chan struct{})
 		var ended <-chan error
 		g.between = func() {
-			ended = serving(t, g, &Server{Public: func(ctx context.Context) ([]netip.Addr, error) {
-				close(looks)
-				<-ctx.Done()
-				return nil, ctx.Err()
-			}}, func() error { t.Error("ready"); return nil })
+			ended = serving(t, g, &Server{Public: lost(looks)}, func() error { t.Error("ready"); return nil })
 			<-looks
 		}
 		_ = g.Delete(t.Context(), vm) // Windows keeps the files that the process has open: a second one deletes them
@@ -610,11 +617,7 @@ func TestServeEnds(t *testing.T) {
 	})
 	t.Run("destroyed while it looks", func(t *testing.T) {
 		g, looks := made(t), make(chan struct{})
-		ended := serving(t, g, &Server{Public: func(ctx context.Context) ([]netip.Addr, error) {
-			close(looks)
-			<-ctx.Done()
-			return nil, ctx.Err()
-		}}, func() error { t.Error("ready"); return nil })
+		ended := serving(t, g, &Server{Public: lost(looks)}, func() error { t.Error("ready"); return nil })
 		<-looks
 		if err := g.Delete(t.Context(), vm); err != nil {
 			t.Error(err)
@@ -630,7 +633,7 @@ func TestServeEnds(t *testing.T) {
 			case looks <- struct{}{}:
 			default:
 			}
-			return home, nil
+			return []netip.Addr{home}, nil
 		}}, func() error { close(ready); return nil })
 		<-ready
 		until(t, "a second look", func() bool { return len(looks) > 1 })
@@ -641,8 +644,8 @@ func TestServeEnds(t *testing.T) {
 }
 
 func TestSettings(t *testing.T) {
-	home := netip.AddrFrom4([4]byte{8, 8, 8, 8})
-	s := &side{public: []netip.Addr{home}, read: time.Now()}
+	mine := netip.AddrFrom4([4]byte{8, 8, 8, 8})
+	s := &side{public: []netip.Addr{mine}, read: time.Now()}
 	all := map[string]*proxy.Rule{"a.example": {}}
 	kept, err := openState(t.TempDir(), vm)
 	if err != nil {
@@ -658,7 +661,7 @@ func TestSettings(t *testing.T) {
 		{config.Network{}, false, false},
 	} {
 		got := settings(orders{Network: c.network}, nil, s, all, kept, slog.New(slog.DiscardHandler))
-		if got.Unreadable != c.unreadable || got.Open != c.open || !got.Stopped || got.Rules["a.example"] == nil || got.Side().Refused(home) == nil {
+		if got.Unreadable != c.unreadable || got.Open != c.open || !got.Stopped || got.Rules["a.example"] == nil || got.Side().Refused(mine) == nil {
 			t.Errorf("%+v: %+v", c.network, got)
 		}
 	}
@@ -727,7 +730,7 @@ func TestStoppedInMemoryOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	list, err := values.Parse(strings.NewReader(forbidden + "\n"))
+	list, err := forbiddenList()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -795,8 +798,8 @@ type refusing struct{ asked []string }
 
 func (r *refusing) RoundTrip(q *http.Request) (*http.Response, error) {
 	r.asked = append(r.asked, q.URL.Path)
-	status, body := http.StatusUnauthorized, `{"error":"invalid_grant"}`
-	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: q}, nil
+	body := strings.NewReader(`{"error":"invalid_grant"}`)
+	return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Body: io.NopCloser(body), Request: q}, nil
 }
 
 func TestLogout(t *testing.T) {

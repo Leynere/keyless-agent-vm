@@ -100,7 +100,7 @@ func (g *Gate) Start(ctx context.Context, vm string, c *config.Sandbox) error {
 		if err != nil {
 			return err
 		}
-		b, err := json.Marshal(orders{c.Agents, c.Network, c.Identities})
+		b, err := json.Marshal(ordersOf(c))
 		if err != nil {
 			return err
 		}

@@ -626,7 +626,7 @@ func TestSignIn(t *testing.T) {
 		refused(t, "another code", b.send("POST", tokens, signInOf(other)), "just gave")
 	}
 	refused(t, "a code that is no text", b.send("POST", tokens, `{"grant_type":"authorization_code","code":["`+c.Given+`"]}`), "just gave")
-	b.says(400, `{"error":"invalid_grant"}`)
+	b.says(400, invalid)
 	passed(t, "a wrong code", b.send("POST", tokens, send))
 	if b.login.SignedIn() {
 		t.Error("signed in with a wrong code")
@@ -848,7 +848,7 @@ func TestRefusedLogin(t *testing.T) {
 		b.load()
 		return b.login.SignedIn()
 	}
-	for status, body := range map[int]string{503: `{"error":"invalid_grant"}`, 429: "{}", 400: `{"error":"invalid_request"}`, 401: `{"error":"invalid_client","client_id":"invalid_grant"}`} {
+	for status, body := range map[int]string{503: invalid, 429: "{}", 400: `{"error":"invalid_request"}`, 401: `{"error":"invalid_client","client_id":"invalid_grant"}`} {
 		if !renew(status, body) {
 			t.Errorf("%d %s: the login passes for refused", status, body)
 		}
@@ -858,16 +858,16 @@ func TestRefusedLogin(t *testing.T) {
 	if passed(t, "a wrong code", b.send("POST", tokens, wrong)); !b.login.SignedIn() {
 		t.Error("a wrong code makes the login before pass for refused")
 	}
-	if renew(400, `{"error":"invalid_grant"}`) || renew(429, "{}") {
+	if renew(400, invalid) || renew(429, "{}") {
 		t.Error("a login that was refused passes for good")
 	}
-	if !renew(200, login(realLogin, realRenew)) || renew(400, `{"error":"invalid_grant"}`) {
+	if !renew(200, login(realLogin, realRenew)) || renew(400, invalid) {
 		t.Error("a login that was renewed after all passes for refused")
 	}
 
 	// It says nothing of a renewal before it whose answer was lost: that one may have given another login.
 	b.login.held.Cut = true
-	if renew(400, `{"error":"invalid_grant"}`); !b.login.held.Cut {
+	if renew(400, invalid); !b.login.held.Cut {
 		t.Error("a login that nobody saw is forgotten")
 	}
 	b.login.held.Client = "its own"
