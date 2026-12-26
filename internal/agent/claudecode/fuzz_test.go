@@ -30,6 +30,7 @@ func FuzzBody(f *testing.F) {
 	for _, s := range []string{
 		`{"mcp_servers":[{"url":"x"}]}`, `{"mcp\u005fservers":[],"tools":[{"type":"web_search_1"}]}`, `{"environment_id":"\u0065nv_01other0000000000000"}`,
 		`{"a":[{"environment_id":"` + noEnv + `"}],"session_id":"` + noSes + `"}`, `{"grant_type":"refresh_token","refresh_token":"x"}`, `{"a":1,"a":2}`,
+		`{"title":"` + myEnv + `","bridge":{"environment_id":null}}`, `{"bridge":{"environment_id":"` + myEnv + `"}}`,
 	} {
 		f.Add(s)
 	}
@@ -51,6 +52,12 @@ func FuzzBody(f *testing.F) {
 			}
 			if holds(read, "session_id", func(v any) bool { return v == noSes }) {
 				t.Errorf("%q passes", body)
+			}
+		}
+		if r := b.send("POST", api+sessions, body, b.mine()...); r.refused == nil {
+			top, _ := read.(map[string]any)
+			if in, _ := top["bridge"].(map[string]any); in["environment_id"] != myEnv {
+				t.Errorf("%q makes a session elsewhere", body)
 			}
 		}
 		if r := b.send("POST", tokens, body); r.refused == nil {

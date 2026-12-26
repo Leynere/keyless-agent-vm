@@ -3,6 +3,7 @@ package claudecode
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -223,44 +224,51 @@ func (l *Login) owns(one string) error {
 	return nil
 }
 
-// judgeOwn refuses a body that names an environment or a session of another sandbox, or of mine.
+// judgeOwn refuses a body that names an environment or a session of another sandbox, or of mine, and a new session that is not
+// put in an environment of this sandbox.
 func (l *Login) judgeOwn(body []byte, as bodyOf) error {
 	if len(body) == 0 && as != created {
 		return nil
 	}
-	if _, err := object(body); err != nil {
+	all, err := object(body)
+	if err != nil {
 		return err
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	mine := false
-	check := func(one string) error {
-		mine = mine || slices.Contains(l.held.Environments, one)
-		return l.owns(one)
-	}
-	err := each(body, func(name, value string) error {
+	err = each(body, func(name, value string) error {
 		field := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(name))
 		switch {
 		case value == "":
 			return nil
 		case strings.HasPrefix(field, "environmentid"):
-			return check(value)
+			return l.owns(value)
 		case strings.HasPrefix(field, "sessionid") && as == moved && !slices.Contains(l.held.Sessions, bare(value)):
 			return errSession
 		case strings.HasPrefix(field, "sessionid") && given.MatchString(value):
-			return check(value)
+			return l.owns(value)
 		}
 		for _, one := range id.FindAllString(value, -1) {
-			if err := check(one); err != nil {
+			if err := l.owns(one); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
-	if err == nil && as == created && !mine {
+	if err == nil && as == created && !slices.Contains(l.held.Environments, placeOf(all)) {
 		return errors.New("a session is created only in this sandbox's own environment: a cloud session is not for a sandbox")
 	}
 	return err
+}
+
+// placeOf gives the environment that a new session is put in, from the one field where F2 saw Claude Code name it. An id
+// anywhere else, such as in the title, does not say where the session runs.
+func placeOf(all map[string]jsontext.Value) string {
+	in, err := object(all["bridge"])
+	if err != nil {
+		return ""
+	}
+	return text(in["environment_id"])
 }
 
 const (

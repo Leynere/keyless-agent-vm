@@ -36,7 +36,7 @@ const (
 	unread   bodyOf = iota
 	question        // to Claude: no MCP server that Anthropic would call for it
 	own             // no environment or session but the sandbox's
-	created         // the same, and it names an environment of the sandbox
+	created         // the same, and it is put in an environment of the sandbox
 	moved           // the same, and a session in any form is one of the sandbox's
 )
 

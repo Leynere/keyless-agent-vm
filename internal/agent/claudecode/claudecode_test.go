@@ -423,6 +423,23 @@ func TestBodies(t *testing.T) {
 		{sessions, `{"title":"environment_id"}`, "own environment"},
 		{sessions, `{"environment_id":"` + noEnv + `"}`, "environment"},
 		{sessions, `{"environment_id":"` + myEnv + `","x":"` + noEnv + `"}`, "environment"},
+		{sessions, `{"title":"` + myEnv + `"}`, "own environment"},
+		{sessions, `{"` + myEnv + `":1}`, "own environment"},
+		{sessions, `{"environment_id":"` + myEnv + `"}`, "own environment"}, // F2 did not see this form
+		{sessions, `{"environment_id":null,"title":"` + myEnv + `"}`, "own environment"},
+		{sessions, `{"metadata":{"environment_id":"` + myEnv + `"}}`, "own environment"},
+		{sessions, `{"metadata":{"bridge":{"environment_id":"` + myEnv + `"}}}`, "own environment"},
+		{sessions, `{"bridge":null,"title":"` + myEnv + `"}`, "own environment"},
+		{sessions, `{"bridge":"` + myEnv + `"}`, "own environment"},
+		{sessions, `{"bridge":[{"environment_id":"` + myEnv + `"}]}`, "own environment"},
+		{sessions, `{"bridge":{"title":"` + myEnv + `"}}`, "own environment"},
+		{sessions, `{"bridge":{"environment_id":null},"title":"` + myEnv + `"}`, "own environment"},
+		{sessions, `{"bridge":{"environment_id":""},"environment_id":"` + myEnv + `"}`, "own environment"},
+		{sessions, `{"bridge":{"environment_id":["` + myEnv + `"]}}`, "own environment"},
+		{sessions, `{"Bridge":{"environment_id":"` + myEnv + `"}}`, "own environment"},
+		{sessions, `{"bridge":{"environment_id":"` + noEnv + `"}}`, "not one that Anthropic gave"},
+		{sessions, `{"bridge":{"environment_id":"` + myEnv + `"},"environment_id":"` + noEnv + `"}`, "not one that Anthropic gave"},
+		{sessions, `{"bridge":{"environment_id":"` + myEnv + `"},"x":"` + noEnv + `"}`, "not one that Anthropic gave"},
 	} {
 		refused(t, c[0]+" "+c[1], b.send("POST", api+c[0], c[1], b.mine()...), c[2])
 	}
@@ -481,7 +498,7 @@ func TestRemoteSecretsStayOut(t *testing.T) {
 		t.Errorf("%s, and %q", r.answer, b.login.held.Environments)
 	}
 	b.says(200, `{"session":{"id":"cse_01made"}}`)
-	passed(t, "a session", b.send("POST", api+sessions, `{"environment_id":"`+myEnv+`"}`, b.mine()...))
+	passed(t, "a session", b.send("POST", api+sessions, `{"bridge":{"environment_id":"`+myEnv+`"}}`, b.mine()...))
 	passed(t, "its read", b.send("GET", api+sessions+"/session_01made", "", b.mine()...))
 }
 
