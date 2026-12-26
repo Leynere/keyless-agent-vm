@@ -9,7 +9,7 @@ import (
 )
 
 // Code is what one sign-in of the sandbox's owner gave. Whoever has the code and the verifier gets the login, from anywhere, so
-// neither enters the sandbox: Claude Code types Given, and the proxy puts the others in its place.
+// neither enters the sandbox: Claude Code sends Given, and the proxy puts the others in its place.
 type Code struct {
 	Given    string `json:"given"`
 	Real     string `json:"real"`
@@ -19,7 +19,12 @@ type Code struct {
 	used bool
 }
 
-// NewLink gives the link of a sign-in, made here: the one that the sandbox writes would be for whoever holds its verifier.
+// Typed is what Claude Code is given at its prompt: it takes no code without a # and something after it, and sends only what
+// comes before it (docs/adr/0002-agents.md).
+func (c Code) Typed() string { return c.Given + "#" + mark }
+
+// NewLink gives the link of a sign-in, made here: the one that the sandbox writes would be for whoever holds its verifier. It
+// has the form of Claude Code's own, with nothing else than the verifier's S256 challenge (docs/adr/0002-agents.md).
 func NewLink() (link, verifier string) {
 	b := make([]byte, 32)
 	_, _ = rand.Read(b) // it never fails

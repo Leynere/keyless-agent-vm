@@ -883,7 +883,7 @@ func TestRefusedLogin(t *testing.T) {
 }
 
 func TestReadCode(t *testing.T) {
-	link, verifier := NewLink()
+	link, verifier := NewLink() // in the form that Claude Code 2.1.357 prints, as ADR 0002 measured it
 	sum := sha256.Sum256([]byte(verifier))
 	if again, other := NewLink(); link != "https://claude.ai/oauth/authorize?z-"+base64.RawURLEncoding.EncodeToString(sum[:]) || again == link || other == verifier || len(verifier) != 43 {
 		t.Errorf("%s, then %s", link, again)
@@ -901,6 +901,9 @@ func TestReadCode(t *testing.T) {
 	a, _ := ReadCode("the-real-code#the-real-state", "v")
 	if b, _ := ReadCode("the-real-code#the-real-state", "v"); a.Given == b.Given {
 		t.Error("what the sandbox gets can be guessed")
+	}
+	if sent, rest, ok := strings.Cut(a.Typed(), "#"); !ok || sent != a.Given || rest == "" || strings.Contains(a.Typed(), a.Real) || strings.Contains(a.Typed(), a.State) {
+		t.Errorf("Claude Code does not take %q, or it says too much", a.Typed())
 	}
 }
 
