@@ -77,14 +77,34 @@ func opened(t *testing.T, r *Runtime, seen func() []string) bool {
 	return false
 }
 
-// TestRealBrowserDefault records what a sandbox can do before browser.enabled is turned off.
+// TestRealBrowserDefault tries what docs/plan.md says of a sandbox while browser.enabled is still on, as sbx installs it. The
+// adapter refuses that setting, so the VM is made without its checks.
 func TestRealBrowserDefault(t *testing.T) {
 	r, seen := onReal(t)
-	defer r.Delete(t.Context(), vm) //nolint:errcheck // the next test deletes it too
-	if err := r.Create(t.Context(), vm, sized(2, "2G", "25G")); err != nil {
+	var list []struct {
+		Key   string
+		Value any
+	}
+	if err := r.read(t.Context(), &list, false, "settings", "ls", "--json"); err != nil {
 		t.Fatal(err)
 	}
-	t.Log("a sandbox opened a page in the browser of this machine:", opened(t, r, seen))
+	on := false
+	for _, s := range list {
+		on = on || s.Key == "browser.enabled" && s.Value == true
+	}
+	if !on {
+		t.Skip("needs sbx's setting browser.enabled on")
+	}
+	defer r.Delete(t.Context(), vm) //nolint:errcheck // the next test deletes it too
+	if err := r.create(t.Context(), vm, sized(2, "2G", "25G")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.start(t.Context(), vm); err != nil {
+		t.Fatal(err)
+	}
+	if opened(t, r, seen) {
+		t.Error("a sandbox opens pages in the browser of this machine by default: docs/plan.md says that it could not")
+	}
 }
 
 // noWayOut asks for a page that this machine can read, by every way around the proxy. Only the page itself counts as reached:

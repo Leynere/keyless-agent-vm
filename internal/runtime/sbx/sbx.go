@@ -168,6 +168,21 @@ func (r *Runtime) host(ctx context.Context) error {
 // Create makes a VM with no folder, skill, MCP server or key of my machine, then opens its port of the proxy. Until then,
 // it reaches nothing.
 func (r *Runtime) Create(ctx context.Context, vm string, c *config.Sandbox) error {
+	if err := r.create(ctx, vm, c); err != nil {
+		return err
+	}
+	if err := r.Start(ctx, vm); err != nil { // it runs already, but only until its last session ends
+		return err
+	}
+	seen, err := r.inspect(ctx, vm)
+	if err != nil {
+		return err
+	}
+	return seen.whole()
+}
+
+// create is Create without its checks.
+func (r *Runtime) create(ctx context.Context, vm string, c *config.Sandbox) error {
 	docker, err := dockerDisk(c)
 	if err != nil {
 		return err
@@ -188,17 +203,8 @@ func (r *Runtime) Create(ctx context.Context, vm string, c *config.Sandbox) erro
 	if err := errors.Join(err, r.forget(vm)); err != nil {
 		return err
 	}
-	if _, err := r.call(ctx, nil, "policy", "allow", "network", "--sandbox", vm, address(way)); err != nil {
-		return err
-	}
-	if err := r.Start(ctx, vm); err != nil { // it runs already, but only until its last session ends
-		return err
-	}
-	seen, err := r.inspect(ctx, vm)
-	if err != nil {
-		return err
-	}
-	return seen.whole()
+	_, err = r.call(ctx, nil, "policy", "allow", "network", "--sandbox", vm, address(way))
+	return err
 }
 
 func address(w Way) string { return "localhost:" + strconv.Itoa(w.Port) }
@@ -250,7 +256,12 @@ func (r *Runtime) Start(ctx context.Context, vm string) error {
 	); err != nil {
 		return err
 	}
-	_, err = r.call(ctx, nil, "--no-input", "run", "-d", "--name", vm)
+	return r.start(ctx, vm)
+}
+
+// start is Start without its checks.
+func (r *Runtime) start(ctx context.Context, vm string) error {
+	_, err := r.call(ctx, nil, "--no-input", "run", "-d", "--name", vm)
 	return err
 }
 
