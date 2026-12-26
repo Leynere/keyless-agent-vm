@@ -20,6 +20,9 @@ import (
 // The scripts that run in a VM. Its root can change what they say: they prevent my mistakes, not an attack, and what they
 // send is checked as hostile. What varies is an argument, never a part of the script.
 const (
+	// probe sends the self-test's value to its proxy, as any program of the VM would send a request.
+	probe = `exec curl -fsS -m 20 -o /dev/null -H "$2" -- "$1"`
+
 	// send writes one file or folder as a tar archive.
 	send = `cd "$HOME" && cd -- "$(dirname -- "$1")" && exec tar -cf - -- "./$(basename -- "$1")"`
 
@@ -238,7 +241,7 @@ func (m *Manager) pull(ctx context.Context, f *manifest.Manifest, what string, s
 	if err := m.sweep(f); err != nil {
 		return "", err
 	}
-	to := filepath.Join(m.Settings.Folders.Quarantine, fmt.Sprintf("%s-%s-%s-%s", f.Name, f.ID, what, time.Now().UTC().Format("20060102-150405.000")))
+	to := m.folder(f, what)
 	ctx, stop := context.WithCancel(ctx)
 	r, w := io.Pipe()
 	ended := make(chan struct{})
@@ -255,6 +258,11 @@ func (m *Manager) pull(ctx context.Context, f *manifest.Manifest, what string, s
 		return "", err
 	}
 	return to, nil
+}
+
+// folder names a new folder of the quarantine.
+func (m *Manager) folder(f *manifest.Manifest, what string) string {
+	return filepath.Join(m.Settings.Folders.Quarantine, fmt.Sprintf("%s-%s-%s-%s", f.Name, f.ID, what, time.Now().UTC().Format("20060102-150405.000")))
 }
 
 // sweep deletes what a copy that was killed left in the quarantine. The sandbox is held: no other copy is at work.

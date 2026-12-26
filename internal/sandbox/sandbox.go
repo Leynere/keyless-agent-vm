@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,6 +16,8 @@ import (
 	"filippo.io/age"
 
 	"github.com/Leynere/keyless-agent-vm/internal/config"
+	"github.com/Leynere/keyless-agent-vm/internal/disk"
+	"github.com/Leynere/keyless-agent-vm/internal/gate"
 	"github.com/Leynere/keyless-agent-vm/internal/manifest"
 	"github.com/Leynere/keyless-agent-vm/internal/runtime"
 	"github.com/Leynere/keyless-agent-vm/internal/transfer"
@@ -25,6 +28,13 @@ type Manager struct {
 	Settings *config.Settings
 	Dir      string // of the manifests, which only the CLI's account reads
 	Runtime  runtime.Runtime
+	Proxy    Proxy
+	// Prepare sets a VM up from its config, at each start, and starts no agent.
+	Prepare func(ctx context.Context, vm string, c *config.Sandbox) error
+	// Agents starts the agents of a VM that passed its self-test. A failure leaves the VM as it is: it is as closed as ever.
+	Agents func(ctx context.Context, vm string, c *config.Sandbox) error
+	// Accept refuses a config that the rest of the CLI cannot honor, before anything is made or started.
+	Accept func(*config.Sandbox) error
 	// Undo deletes a resource of the manifest, by its kind, all but the VM. One already deleted is no error.
 	Undo map[string]func(ctx context.Context, id string) error
 	// Transcripts are the agents' own records, collected by destroy: paths under the home folder of the VM's user.
@@ -33,6 +43,38 @@ type Manager struct {
 	// may never do it.
 	Patience struct{ Start, Check, Collect, Stop time.Duration }
 	Warn     func(string)
+}
+
+// Proxy gives each VM its only way out: *gate.Gate.
+type Proxy interface {
+	// Make makes what the proxy of a VM holds. ProxyKind is its entry in the manifest.
+	Make(vm, name string) error
+	// Start starts it, again if it runs, with a config that was checked, or with the last one when it is nil.
+	Start(ctx context.Context, vm string, c *config.Sandbox) error
+	// Stop stops it. One that does not run is no error.
+	Stop(ctx context.Context, vm string) error
+	// Up says why it lets nothing through, if it does not: gate.ErrStopped after a forbidden value.
+	Up(ctx context.Context, vm string) error
+	// Test checks that what send sends from the VM comes through it.
+	Test(ctx context.Context, vm string, send func(url, header string) error) error
+	Resume(ctx context.Context, vm string) error
+	// Logs gives the files of its log.
+	Logs(vm string) []string
+}
+
+// The kinds of what the core has made for a sandbox, in the manifest.
+const (
+	ProxyKind  = "proxy"        // what Proxy.Make made
+	ClaudeKind = "claude-login" // one that Claude Code may have since a start, held by the proxy
+)
+
+// logins writes down the logins that the agents of a config can get, before they run.
+func logins(f *manifest.Manifest, c *config.Sandbox) error {
+	r := manifest.Resource{Kind: ClaudeKind, ID: f.VM()}
+	if c.Agents.ClaudeCode == nil || slices.Contains(f.Resources, r) {
+		return nil
+	}
+	return f.Add(r.Kind, r.ID)
 }
 
 // Create makes the sandbox of <name>.yaml. When it fails, what it made stays in the manifest, for destroy.
@@ -50,17 +92,47 @@ func (m *Manager) create(ctx context.Context, c *config.Sandbox) error {
 		return err
 	}
 	defer f.Close()
-	if err := m.Runtime.Create(ctx, f.VM(), c); err != nil {
+	if err := m.make(ctx, f, c); err != nil {
 		return errors.Join(fmt.Errorf("the VM was not made: %w\nRun destroy %s to remove what is left", err, c.Name), m.abandon(ctx, f.VM()))
 	}
-	if err := m.audit(ctx, f.VM()); err != nil {
+	if err := m.audit(ctx, f.VM(), c); err != nil {
 		return err
 	}
 	f.Ready, f.Checked = true, true
 	if err := f.Save(); err != nil {
 		return errors.Join(fmt.Errorf("the sandbox was not recorded, so the VM is stopped: %w\nRun destroy %s", err, c.Name), m.abandon(ctx, f.VM()))
 	}
+	return m.agents(ctx, f, c)
+}
+
+func (m *Manager) agents(ctx context.Context, f *manifest.Manifest, c *config.Sandbox) error {
+	if c == nil || m.Agents == nil {
+		return nil
+	}
+	if err := m.Proxy.Up(ctx, f.VM()); errors.Is(err, gate.ErrStopped) { // already said: they could reach nothing
+		return nil
+	}
+	if err := m.Agents(ctx, f.VM(), c); err != nil {
+		return fmt.Errorf("the sandbox runs, without its agents: %w\nRun start %s to try again", err, f.Name)
+	}
 	return nil
+}
+
+// make makes the proxy first: the VM needs its port and its password.
+func (m *Manager) make(ctx context.Context, f *manifest.Manifest, c *config.Sandbox) error {
+	if err := f.Add(ProxyKind, f.VM()); err != nil {
+		return err
+	}
+	if err := m.Proxy.Make(f.VM(), c.Name); err != nil {
+		return err
+	}
+	if err := logins(f, c); err != nil {
+		return err
+	}
+	if err := m.Proxy.Start(ctx, f.VM(), c); err != nil {
+		return err
+	}
+	return m.Runtime.Create(ctx, f.VM(), c)
 }
 
 // abandon stops a VM whose create did not go to its end: it may run, and nobody could use it.
@@ -68,28 +140,53 @@ func (m *Manager) abandon(ctx context.Context, vm string) error {
 	ctx, end := context.WithTimeout(context.WithoutCancel(ctx), m.Patience.Stop)
 	defer end()
 	err := m.Runtime.Stop(ctx, vm)
-	if err == nil {
-		return nil
+	if err != nil {
+		if states, unknown := m.Runtime.States(ctx); unknown == nil && (states[vm] == "" || states[vm] == runtime.Stopped) {
+			err = nil // there was nothing to stop
+		} else {
+			err = fmt.Errorf("the VM may still run: %w", err)
+		}
 	}
-	if states, unknown := m.Runtime.States(ctx); unknown == nil && (states[vm] == "" || states[vm] == runtime.Stopped) {
-		return nil // there was nothing to stop
-	}
-	return fmt.Errorf("the VM may still run: %w", err)
+	return errors.Join(err, m.Proxy.Stop(ctx, vm))
 }
 
-// audit stops a VM that is not as closed as it was made.
-func (m *Manager) audit(ctx context.Context, vm string) error {
-	if err := m.Runtime.Audit(ctx, vm); err != nil {
+// audit sets a VM up, and stops one that is not as closed as it was made, or whose traffic does not come through its proxy.
+// The config is nil when destroy starts it, only to look at what it holds.
+func (m *Manager) audit(ctx context.Context, vm string, c *config.Sandbox) error {
+	err := m.Runtime.Audit(ctx, vm)
+	if err == nil && c != nil && m.Prepare != nil {
+		if err = m.Prepare(ctx, vm, c); err != nil {
+			if closed := m.Proxy.Up(ctx, vm); errors.Is(closed, gate.ErrStopped) { // what it downloads cannot come: start does it later
+				err = fmt.Errorf("%w\nThe VM was not set up: %w", closed, err)
+			}
+		}
+	}
+	if err == nil {
+		err = m.test(ctx, vm)
+	}
+	if errors.Is(err, gate.ErrStopped) { // nothing goes out at all, and its owner needs to look inside
+		m.Warn(err.Error())
+		err = nil
+	}
+	if err != nil {
 		// Also when the audit failed because the command was interrupted.
 		return errors.Join(fmt.Errorf("the self-test failed, so the VM is stopped: %w", err), m.halt(context.WithoutCancel(ctx), vm))
 	}
 	return nil
 }
 
+// test has the VM send a value to its proxy, with the settings that every program in it uses.
+func (m *Manager) test(ctx context.Context, vm string) error {
+	return m.Proxy.Test(ctx, vm, func(url, header string) error {
+		return m.Runtime.Run(ctx, vm, nil, io.Discard, "sh", "-c", probe, "sh", url, header)
+	})
+}
+
+// halt stops a VM, then its proxy, which logs what the VM does until its end.
 func (m *Manager) halt(ctx context.Context, vm string) error {
 	ctx, end := context.WithTimeout(ctx, m.Patience.Stop)
 	defer end()
-	return m.Runtime.Stop(ctx, vm)
+	return errors.Join(m.Runtime.Stop(ctx, vm), m.Proxy.Stop(ctx, vm))
 }
 
 // config reads a sandbox's config, from the configs folder only, and has the runtime agree to it.
@@ -113,12 +210,18 @@ func (m *Manager) config(ctx context.Context, name string) (*config.Sandbox, err
 	if err != nil {
 		return nil, fmt.Errorf("%s:\n%w", path, err)
 	}
+	if m.Accept != nil {
+		if err := m.Accept(c); err != nil {
+			return nil, fmt.Errorf("%s:\n%w", path, err)
+		}
+	}
 	return c, m.Runtime.Check(ctx, c)
 }
 
 // Start starts a stopped sandbox.
 func (m *Manager) Start(ctx context.Context, name string) error {
-	if _, err := m.config(ctx, name); err != nil {
+	c, err := m.config(ctx, name)
+	if err != nil {
 		return err
 	}
 	f, err := m.open(name)
@@ -126,11 +229,14 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 		return err
 	}
 	defer f.Close()
+	if !slices.Contains(f.Resources, manifest.Resource{Kind: ProxyKind, ID: f.VM()}) {
+		return fmt.Errorf("the destroy of %s went too far to take it back, its proxy is gone: run destroy %s again", name, name)
+	}
 	// It will hold new work: a destroy that was interrupted begins again.
 	if err := errors.Join(clearMark(f, &f.Collected), clearMark(f, &f.Destroying)); err != nil {
 		return err
 	}
-	return m.start(ctx, f)
+	return m.start(ctx, f, c)
 }
 
 // clearMark takes back a mark of the manifest, on the disk too, before anything relies on its absence.
@@ -142,15 +248,24 @@ func clearMark(f *manifest.Manifest, mark *bool) error {
 	return f.Save()
 }
 
-func (m *Manager) start(ctx context.Context, f *manifest.Manifest) error {
+func (m *Manager) start(ctx context.Context, f *manifest.Manifest, c *config.Sandbox) error {
 	if err := clearMark(f, &f.Checked); err != nil { // if this command dies here, the VM runs and nobody has checked it
 		return err
 	}
-	if err := m.Runtime.Start(ctx, f.VM()); err != nil {
+	if c != nil {
+		if err := logins(f, c); err != nil {
+			return err
+		}
+	}
+	err := m.Proxy.Start(ctx, f.VM(), c)
+	if err == nil {
+		err = m.Runtime.Start(ctx, f.VM())
+	}
+	if err != nil {
 		// It may run all the same, when the command was interrupted for instance, and nobody has checked it.
 		return errors.Join(fmt.Errorf("the VM did not start as it should, so it is stopped: %w", err), m.halt(context.WithoutCancel(ctx), f.VM()))
 	}
-	if err := m.audit(ctx, f.VM()); err != nil {
+	if err := m.audit(ctx, f.VM(), c); err != nil {
 		return err
 	}
 	f.Checked = true
@@ -158,7 +273,7 @@ func (m *Manager) start(ctx context.Context, f *manifest.Manifest) error {
 		f.Checked = false
 		return errors.Join(fmt.Errorf("the self-test was not recorded, so the VM is stopped: %w", err), m.halt(context.WithoutCancel(ctx), f.VM()))
 	}
-	return nil
+	return m.agents(ctx, f, c)
 }
 
 // Stop stops a sandbox, which keeps its disk.
@@ -174,7 +289,7 @@ func (m *Manager) Stop(ctx context.Context, name string) error {
 	if err != nil { // a full disk, for instance, is no reason to let it run
 		err = fmt.Errorf("the stop was not recorded, so a destroy could miss new work: run stop %s again first: %w", name, err)
 	}
-	return errors.Join(err, m.Runtime.Stop(ctx, f.VM()))
+	return errors.Join(err, m.Runtime.Stop(ctx, f.VM()), m.Proxy.Stop(ctx, f.VM()))
 }
 
 // open gives a sandbox whose create went to its end.
@@ -220,6 +335,10 @@ func (m *Manager) recheck(ctx context.Context, f *manifest.Manifest) error {
 	if states[f.VM()] != runtime.Running {
 		return fmt.Errorf("the sandbox %s is not running: start it", f.Name)
 	}
+	// One closed by a forbidden value is still used, to see what happened. One that does not run is no danger: nothing goes out.
+	if err := m.Proxy.Up(ctx, f.VM()); err != nil && !errors.Is(err, gate.ErrStopped) {
+		return err
+	}
 	err = m.Runtime.Audit(ctx, f.VM())
 	if err == nil || ctx.Err() != nil { // interrupted: the VM is not used, and the agents at work in it go on
 		return err
@@ -235,7 +354,34 @@ func (m *Manager) Terminal(ctx context.Context, name string, command ...string) 
 		return err
 	}
 	f.Close()
-	return m.Runtime.Terminal(ctx, f.VM(), command...)
+	err = m.Runtime.Terminal(ctx, f.VM(), command...)
+	var ended *exec.ExitError
+	if errors.As(err, &ended) && ended.ExitCode() > 0 {
+		return Exit(ended.ExitCode())
+	}
+	return err
+}
+
+// Exit is how the command of a terminal ended, which said why itself.
+type Exit int
+
+func (e Exit) Error() string { return fmt.Sprintf("the terminal ended with code %d", int(e)) }
+
+// Resume lets the traffic of a sandbox through again, after a forbidden value stopped it.
+func (m *Manager) Resume(ctx context.Context, name string) error {
+	f, err := m.usable(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := m.Proxy.Resume(ctx, f.VM()); err != nil {
+		return err
+	}
+	// It may have been stopped since before its start, which then could not test it.
+	if err := m.test(ctx, f.VM()); err != nil && ctx.Err() == nil {
+		return errors.Join(fmt.Errorf("the self-test failed, so the VM is stopped: %w", err), clearMark(f, &f.Checked), m.halt(context.WithoutCancel(ctx), f.VM()))
+	}
+	return ctx.Err()
 }
 
 // Destroy deletes a sandbox and all that was made for it. Without force, it refuses while there is unpushed work, or if
@@ -251,6 +397,7 @@ func (m *Manager) Destroy(ctx context.Context, name string, force bool) error {
 
 func (m *Manager) destroy(ctx context.Context, f *manifest.Manifest, force bool) error {
 	if f.Ready { // also when it was collected: the VM may have run since
+		left := true
 		if err := m.leave(ctx, f, force); err != nil {
 			if !force || ctx.Err() != nil { // ctx is the one of whoever runs the command, not of our own patience
 				return fmt.Errorf("%w\nThe VM is kept. destroy --force goes on without", err)
@@ -260,7 +407,18 @@ func (m *Manager) destroy(ctx context.Context, f *manifest.Manifest, force bool)
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-		} else {
+			left = false
+		}
+		if !f.Collected { // otherwise, the destroy that collected it kept the log too
+			if err := m.keepLog(f); err != nil {
+				err = fmt.Errorf("the proxy's log was not collected: %w", err)
+				if !force {
+					return fmt.Errorf("%w\nThe VM is kept. destroy --force goes on without", err)
+				}
+				m.Warn(err.Error())
+			}
+		}
+		if left {
 			f.Collected = true // otherwise, if this destroy does not end, the next one looks at the VM
 		}
 		f.Destroying = true
@@ -273,6 +431,11 @@ func (m *Manager) destroy(ctx context.Context, f *manifest.Manifest, force bool)
 		if err := m.sweep(f); err != nil {
 			m.Warn(err.Error())
 		}
+	} else if err := m.abandon(ctx, f.VM()); err != nil { // a create that was killed left it running, maybe
+		if !force || ctx.Err() != nil {
+			return err
+		}
+		m.Warn(err.Error())
 	}
 	for _, r := range slices.Backward(slices.Clone(f.Resources)) {
 		undo := m.Undo[r.Kind]
@@ -283,7 +446,11 @@ func (m *Manager) destroy(ctx context.Context, f *manifest.Manifest, force bool)
 			return fmt.Errorf("this version cannot delete the %s %s: use the one that made it", r.Kind, r.ID)
 		}
 		if err := undo(ctx, r.ID); err != nil {
-			return fmt.Errorf("the %s %s is not deleted: %w\nRun destroy %s again", r.Kind, r.ID, err, f.Name)
+			if !force || r.Kind != ClaudeKind || ctx.Err() != nil {
+				return fmt.Errorf("the %s %s is not deleted: %w\nRun destroy %s again", r.Kind, r.ID, err, f.Name)
+			}
+			// Nothing here can do more, and its owner can.
+			m.Warn(fmt.Sprintf("the Claude login of %s may still work: sign it out on claude.ai, in the settings of the account (%v)", f.Name, err))
 		}
 		if err := f.Drop(r); err != nil {
 			if !force || r.Kind == manifest.VM {
@@ -374,7 +541,7 @@ func (m *Manager) look(ctx context.Context, f *manifest.Manifest, force bool) (s
 func (m *Manager) wake(ctx context.Context, f *manifest.Manifest) error {
 	ctx, end := context.WithTimeout(ctx, m.Patience.Start)
 	defer end()
-	return m.start(ctx, f)
+	return m.start(ctx, f, nil)
 }
 
 func (m *Manager) recipients() ([]age.Recipient, error) {
@@ -397,6 +564,47 @@ func (m *Manager) collect(ctx context.Context, f *manifest.Manifest) (string, er
 	defer end()
 	seal := func(w io.Writer) (io.WriteCloser, error) { return age.Encrypt(w, to...) }
 	return m.pull(ctx, f, "transcripts", seal, append([]string{"sh", "-c", transcripts, "sh"}, m.Transcripts...))
+}
+
+// keepLog encrypts the proxy's log into the quarantine, once the proxy is stopped.
+func (m *Manager) keepLog(f *manifest.Manifest) error {
+	logs := m.Proxy.Logs(f.VM())
+	if len(logs) == 0 {
+		return nil
+	}
+	to, err := m.recipients()
+	if err != nil {
+		return err
+	}
+	folder := m.folder(f, "proxy")
+	part := folder + ".part"
+	if err := os.Mkdir(part, 0o750); err != nil {
+		return err
+	}
+	for _, path := range logs {
+		if err := seal(path, filepath.Join(part, filepath.Base(path)+".age"), to); err != nil {
+			return errors.Join(err, os.RemoveAll(part))
+		}
+	}
+	return disk.Replace(part, folder)
+}
+
+func seal(from, to string, recipients []age.Recipient) error {
+	in, err := os.Open(from) //nolint:gosec // a log of the CLI's own folder
+	if err != nil {
+		return err
+	}
+	defer in.Close()                                                      //nolint:errcheck // only read
+	out, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // in the quarantine
+	if err != nil {
+		return err
+	}
+	w, err := age.Encrypt(out, recipients...)
+	if err == nil {
+		_, err = io.Copy(w, in)
+		err = errors.Join(err, w.Close(), out.Sync())
+	}
+	return errors.Join(err, out.Close())
 }
 
 // Rebuild deletes a sandbox and makes it again from its config, which is checked first.

@@ -19,6 +19,7 @@ import (
 	"filippo.io/age"
 
 	"github.com/Leynere/keyless-agent-vm/internal/config"
+	"github.com/Leynere/keyless-agent-vm/internal/gate"
 	"github.com/Leynere/keyless-agent-vm/internal/manifest"
 	"github.com/Leynere/keyless-agent-vm/internal/runtime"
 )
@@ -42,6 +43,13 @@ type fake struct {
 	onRun   func(script string)
 	onStop  func()
 	onAudit func()
+	proxies map[string]bool // by VM, whether they run
+	closed  bool            // by a forbidden value
+	around  bool            // the VM's traffic goes around its proxy
+	last    *config.Sandbox // the config of the last start
+	log     string          // the file of the proxies' log, if any
+	ends    error           // how a terminal does
+	broken  error           // what an audit says
 }
 
 func (f *fake) call(name string) error {
@@ -128,7 +136,80 @@ func (f *fake) Audit(ctx context.Context, _ string) error {
 	if f.onAudit != nil {
 		f.onAudit()
 	}
-	return errors.Join(f.hang(ctx, "audit"), f.call("audit"))
+	return errors.Join(f.hang(ctx, "audit"), f.call("audit"), f.broken)
+}
+
+// door is the proxies of the fake.
+type door struct{ *fake }
+
+func (d door) Make(vm, _ string) error {
+	if _, ok := d.proxies[vm]; ok {
+		return errors.New("made twice")
+	}
+	if err := d.call("proxy make"); err != nil {
+		return err
+	}
+	d.proxies[vm] = false
+	return nil
+}
+
+func (d door) Start(_ context.Context, vm string, c *config.Sandbox) error {
+	if err := d.call("proxy start"); err != nil {
+		return err
+	}
+	if _, ok := d.proxies[vm]; !ok {
+		return errors.New("no such proxy")
+	}
+	if c != nil {
+		d.last = c
+	}
+	d.proxies[vm] = true
+	return nil
+}
+
+func (d door) Stop(ctx context.Context, vm string) error {
+	if err := errors.Join(ctx.Err(), d.call("proxy stop")); err != nil {
+		return err
+	}
+	if d.proxies[vm] && d.vms[vm] == runtime.Running && d.hanging != "stop" && d.fail != "stop" {
+		d.t.Errorf("the proxy stops before the VM, so its log misses the end: %v", d.calls)
+	}
+	if _, ok := d.proxies[vm]; ok {
+		d.proxies[vm] = false
+	}
+	return nil
+}
+
+func (d door) Up(_ context.Context, vm string) error {
+	if !d.proxies[vm] {
+		return errors.New("the proxy does not run")
+	}
+	if d.closed {
+		return gate.ErrStopped
+	}
+	return nil
+}
+
+func (d door) Test(ctx context.Context, vm string, send func(url, header string) error) error {
+	if err := errors.Join(d.call("proxy test"), d.Up(ctx, vm)); err != nil {
+		return err
+	}
+	if d.around {
+		return errors.New("the traffic goes around the proxy")
+	}
+	return send("https://test.invalid", "X-Test: 1")
+}
+
+func (d door) Resume(context.Context, string) error {
+	d.closed = false
+	return d.call("proxy resume")
+}
+
+func (d door) Logs(string) []string {
+	if d.log == "" {
+		return nil
+	}
+	return []string{d.log}
 }
 
 func (f *fake) hang(ctx context.Context, call string) error {
@@ -139,7 +220,9 @@ func (f *fake) hang(ctx context.Context, call string) error {
 	return ctx.Err()
 }
 
-func (f *fake) Terminal(context.Context, string, ...string) error { return f.call("terminal") }
+func (f *fake) Terminal(context.Context, string, ...string) error {
+	return errors.Join(f.call("terminal"), f.ends)
+}
 
 func (f *fake) Run(ctx context.Context, vm string, in io.Reader, out io.Writer, command ...string) error {
 	if err := f.call("run"); err != nil {
@@ -156,6 +239,9 @@ func (f *fake) Run(ctx context.Context, vm string, in io.Reader, out io.Writer, 
 		f.onRun(command[2])
 	}
 	script, args := command[2], command[min(4, len(command)):]
+	if script == probe {
+		return nil // TestProbe reads what it sends
+	}
 	if f.said != "" && script == unpushed {
 		_, err := io.WriteString(out, f.said)
 		return err
@@ -224,7 +310,7 @@ func newLab(t *testing.T) *lab {
 		}
 		return filepath.Join(root, name)
 	}
-	l := &lab{fake: &fake{t: t, root: at("vms"), vms: map[string]runtime.State{}, budget: -1}, tokens: map[string]bool{}}
+	l := &lab{fake: &fake{t: t, root: at("vms"), vms: map[string]runtime.State{}, proxies: map[string]bool{}, budget: -1}, tokens: map[string]bool{}}
 	if l.key, err = age.GenerateHybridIdentity(); err != nil {
 		t.Fatal(err)
 	}
@@ -232,13 +318,30 @@ func newLab(t *testing.T) *lab {
 	s.ValuesList = filepath.Join(s.Folders.Configs, "values.txt")
 	write(t, s.ValuesList, "x")
 	l.Manager = &Manager{
-		Settings: s, Dir: filepath.Join(root, "state"), Runtime: l.fake, Transcripts: []string{".claude/projects", "none"}, Warn: func(w string) { l.warned = append(l.warned, w) },
+		Settings: s, Dir: filepath.Join(root, "state"), Runtime: l.fake, Proxy: door{l.fake}, Transcripts: []string{".claude/projects", "none"}, Warn: func(w string) { l.warned = append(l.warned, w) },
 		Undo: map[string]func(context.Context, string) error{"token": func(_ context.Context, id string) error {
 			if err := l.call("revoke"); err != nil {
 				return err
 			}
 			delete(l.tokens, id)
 			return nil
+		}, ProxyKind: func(_ context.Context, id string) error {
+			if err := l.call("proxy delete"); err != nil {
+				return err
+			}
+			if l.vms[id] == runtime.Running && l.hanging != "stop" { // but for a forced destroy of a VM that never stops
+				t.Error("the proxy goes before the VM is stopped")
+			}
+			delete(l.proxies, id)
+			return nil
+		}, ClaudeKind: func(_ context.Context, id string) error {
+			if l.vms[id] == runtime.Running && l.hanging != "stop" {
+				t.Error("logged out while the VM runs")
+			}
+			if _, ok := l.proxies[id]; !ok && !slices.Contains(l.calls, "logout") {
+				t.Error("logged out after the proxy's secrets are gone")
+			}
+			return l.call("logout")
 		}},
 	}
 	l.Patience.Start, l.Patience.Check, l.Patience.Collect, l.Patience.Stop = time.Minute, time.Minute, time.Minute, time.Minute
@@ -376,11 +479,11 @@ func TestRefused(t *testing.T) {
 	if l.Manager.Start(ctx, "dev") == nil || l.Manager.Terminal(ctx, "dev") == nil {
 		t.Error("a sandbox that was not made whole is used")
 	}
-	if got, err := l.List(ctx); err != nil || len(got) != 1 || len(got[0].Left) != 1 {
+	if got, err := l.List(ctx); err != nil || len(got) != 1 || len(got[0].Left) != 3 {
 		t.Errorf("list does not show what is left: %+v, %v", got, err)
 	}
-	if err := l.Destroy(ctx, "dev", false); err != nil || len(l.vms) > 0 {
-		t.Errorf("%v, %v", err, l.vms)
+	if err := l.Destroy(ctx, "dev", false); err != nil || len(l.vms)+len(l.proxies) > 0 {
+		t.Errorf("%v, %v, %v", err, l.vms, l.proxies)
 	}
 	if err := l.Manager.Create(ctx, "dev"); err != nil {
 		t.Fatal(err)
@@ -394,7 +497,7 @@ func TestRefused(t *testing.T) {
 // Killed at any step, create and destroy leave nothing that destroy does not find.
 func TestKilled(t *testing.T) {
 	ctx := t.Context()
-	for step := range 20 {
+	for step := range 60 {
 		l := newLab(t)
 		l.budget = step
 		err := l.Manager.Create(ctx, "dev")
@@ -415,8 +518,8 @@ func TestKilled(t *testing.T) {
 		if err := l.Destroy(ctx, "dev", false); err != nil && !errors.Is(err, manifest.ErrNone) {
 			t.Errorf("step %d (%v): %v", step, l.calls, err)
 		}
-		if len(l.vms) > 0 || len(l.tokens) > 0 {
-			t.Errorf("step %d (%v): left %v, %v", step, l.calls, l.vms, l.tokens)
+		if len(l.vms) > 0 || len(l.tokens) > 0 || len(l.proxies) > 0 {
+			t.Errorf("step %d (%v): left %v, %v, %v", step, l.calls, l.vms, l.tokens, l.proxies)
 		}
 		if n := len(l.quarantine(t)); n > 2 { // once more if killed just after
 			t.Errorf("step %d: collected %d times", step, n)
@@ -673,14 +776,8 @@ func TestCreateCutShort(t *testing.T) {
 		}
 	}
 	l := newLab(t)
-	l.fail = "stop"
-	l.onAudit = func() {
-		write(t, filepath.Join(l.Dir, "dev.json.new", "x"), "")
-		for vm := range l.vms {
-			l.vms[vm] = "paused"
-		}
-	}
-	if err := l.Manager.Create(t.Context(), "dev"); err == nil || !strings.Contains(err.Error(), "may still run") {
+	l.fail, l.vms["kav-x"] = "stop", "paused"
+	if err := l.abandon(t.Context(), "kav-x"); err == nil || !strings.Contains(err.Error(), "may still run") {
 		t.Errorf("a state that is not known passes for stopped: %v", err)
 	}
 	l = newLab(t)
@@ -885,7 +982,7 @@ func TestForcedHalfWay(t *testing.T) {
 	}
 	l.token(t)
 	vm := filepath.Base(l.home(t))
-	l.archive, l.fail = pack(t, "a", tar.TypeSymlink), "delete"
+	l.archive, l.fail = pack(t, "a", tar.TypeSymlink), "proxy delete"
 	l.onRun = func(string) { l.calls = nil }
 	if err := l.Destroy(ctx, "dev", true); err == nil || len(l.tokens) != 0 {
 		t.Fatalf("%v, %v", err, l.tokens)
@@ -896,7 +993,7 @@ func TestForcedHalfWay(t *testing.T) {
 	l.fail = ""
 	for _, state := range []runtime.State{runtime.Stopped, runtime.Running} { // started again outside the CLI
 		l.vms[vm] = state
-		if got, err := l.List(ctx); err != nil || len(got) != 1 || len(got[0].Left) != 1 {
+		if got, err := l.List(ctx); err != nil || len(got) != 1 || len(got[0].Left) != 2 {
 			t.Errorf("%s: list does not show what is left: %+v, %v", state, got, err)
 		}
 		if err := l.Manager.Terminal(ctx, "dev"); err == nil || !strings.Contains(err.Error(), "destroy") {
@@ -908,6 +1005,268 @@ func TestForcedHalfWay(t *testing.T) {
 	}
 	if got, err := l.List(ctx); err != nil || len(got) != 1 || got[0].Left != nil {
 		t.Errorf("%+v, %v", got, err)
+	}
+	l.fail = "delete" // once its proxy is gone
+	if err := l.Destroy(ctx, "dev", true); err == nil || len(l.proxies) != 0 {
+		t.Fatalf("%v, %v", err, l.proxies)
+	}
+	l.fail = ""
+	if err := l.Manager.Start(ctx, "dev"); err == nil || !strings.Contains(err.Error(), "too far") || l.vms[vm] != runtime.Stopped {
+		t.Errorf("a sandbox starts without its proxy: %v, %v", err, l.vms)
+	}
+	if err := l.Destroy(ctx, "dev", true); err != nil || len(l.vms) != 0 {
+		t.Error(err)
+	}
+}
+
+func (l *lab) running() (n int) {
+	for _, up := range l.proxies {
+		if up {
+			n++
+		}
+	}
+	return n
+}
+
+// The proxy runs before the VM does, and until it is stopped.
+func TestProxyFollowsTheVM(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	order := func(first, then string) {
+		t.Helper()
+		if a, b := slices.Index(l.calls, first), slices.Index(l.calls, then); a < 0 || b < a {
+			t.Errorf("not %s, then %s: %v", first, then, l.calls)
+		}
+		l.calls = nil
+	}
+	prepared := 0
+	l.Prepare = func(_ context.Context, _ string, c *config.Sandbox) error {
+		prepared++
+		if c.Name != "dev" || l.calls[len(l.calls)-1] != "audit" {
+			t.Errorf("not prepared right after the audit, or from another config: %v", l.calls)
+		}
+		return l.call("prepare")
+	}
+	if err := l.Manager.Create(ctx, "dev"); err != nil || l.running() != 1 {
+		t.Fatal(err, l.proxies)
+	}
+	order("proxy start", "create")
+	if err := l.Manager.Stop(ctx, "dev"); err != nil || l.running() != 0 {
+		t.Fatal(err, l.proxies)
+	}
+	order("stop", "proxy stop")
+	l.config(t, "second", 1)
+	l.fail = "create"
+	if err := l.Manager.Create(ctx, "second"); err == nil || l.running() != 0 {
+		t.Errorf("a create that fails leaves a proxy running: %v, %v", err, l.proxies)
+	}
+	l.fail = ""
+	if err := l.Destroy(ctx, "second", false); err != nil {
+		t.Fatal(err)
+	}
+	l.calls = nil
+	l.config(t, "dev", 3)
+	if err := l.Manager.Start(ctx, "dev"); err != nil || l.running() != 1 || l.last.Resources.CPUs != 3 {
+		t.Fatal(err, l.proxies, l.last)
+	}
+	order("proxy start", "start")
+	for _, fail := range []string{"proxy start", "prepare", "proxy test"} {
+		l.fail = fail
+		if err := l.Manager.Start(ctx, "dev"); err == nil || l.running() != 0 || l.vms[filepath.Base(l.home(t))] != runtime.Stopped {
+			t.Errorf("%s fails: %v, %v, %v", fail, err, l.proxies, l.vms)
+		}
+		l.fail = ""
+		if l.Manager.Terminal(ctx, "dev") == nil {
+			t.Errorf("%s failed, and a terminal opens", fail)
+		}
+	}
+	l.around = true
+	if err := l.Manager.Start(ctx, "dev"); err == nil || l.vms[filepath.Base(l.home(t))] != runtime.Stopped {
+		t.Errorf("its traffic goes around the proxy: %v", err)
+	}
+	l.around = false
+	if err := l.Manager.Start(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	l.proxies[filepath.Base(l.home(t))] = false // killed
+	if err := l.Manager.Terminal(ctx, "dev"); err == nil {
+		t.Error("a terminal opens without the proxy")
+	}
+	before := prepared
+	if err := errors.Join(os.Remove(filepath.Join(l.Settings.Folders.Configs, "dev.yaml")), l.Destroy(ctx, "dev", false)); err != nil || len(l.proxies) != 0 {
+		t.Errorf("without its config: %v, %v", err, l.proxies)
+	}
+	if prepared != before {
+		t.Error("destroy prepares the VM as if it were used again")
+	}
+}
+
+func TestClosedByAForbiddenValue(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	l.closed = true
+	l.Prepare = func(context.Context, string, *config.Sandbox) error { return errors.New("no download") }
+	l.Agents = func(context.Context, string, *config.Sandbox) error { return l.call("agents") }
+	if err := errors.Join(l.Manager.Terminal(ctx, "dev"), l.Manager.Stop(ctx, "dev"), l.Manager.Start(ctx, "dev"), l.Manager.Terminal(ctx, "dev")); err != nil {
+		t.Errorf("its owner cannot look inside: %v", err)
+	}
+	if len(l.warned) != 1 || !strings.Contains(l.warned[0], "resume") || !strings.Contains(l.warned[0], "no download") {
+		t.Errorf("start does not say it: %q", l.warned)
+	}
+	if slices.Contains(l.calls, "agents") {
+		t.Error("agents start, and can reach nothing")
+	}
+	l.around = true
+	if err := l.Resume(ctx, "dev"); err == nil || l.vms[filepath.Base(l.home(t))] != runtime.Stopped {
+		t.Errorf("its traffic goes around the proxy once it is open: %v", err)
+	}
+	l.around = false
+	if err := l.Manager.Start(ctx, "dev"); err == nil || l.vms[filepath.Base(l.home(t))] != runtime.Stopped {
+		t.Errorf("a VM that is not set up, with a proxy that is open: %v", err)
+	}
+	l.Prepare = nil
+	if err := errors.Join(l.Manager.Start(ctx, "dev"), l.Resume(ctx, "dev"), l.Manager.Terminal(ctx, "dev")); err != nil || l.closed {
+		t.Error(err)
+	}
+}
+
+// Only the end of what runs in the terminal is its own: main says the others.
+func TestTerminalEnds(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := exec.CommandContext(ctx, self, "-no-such-flag").Run() //nolint:gosec // this test itself
+	l.ends = failed
+	var ended Exit
+	if err := l.Manager.Terminal(ctx, "dev"); !errors.As(err, &ended) || ended != 2 {
+		t.Errorf("%v", err)
+	}
+	l.ends, l.broken = nil, failed
+	if err := l.Manager.Terminal(ctx, "dev"); err == nil || errors.As(err, &ended) {
+		t.Errorf("a failure of the self-test passes for the terminal's: %v", err)
+	}
+}
+
+// A sandbox that is started after its login was ended can get another one, to end too.
+func TestAnotherLogin(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	l.archive, l.fail = pack(t, "a.jsonl", tar.TypeReg), "proxy delete"
+	if err := l.Destroy(ctx, "dev", false); err == nil || !slices.Contains(l.calls, "logout") {
+		t.Fatalf("%v, %v", err, l.calls)
+	}
+	l.fail, l.calls = "", nil
+	if err := errors.Join(l.Manager.Start(ctx, "dev"), l.Destroy(ctx, "dev", false)); err != nil || !slices.Contains(l.calls, "logout") {
+		t.Errorf("%v, %v", err, l.calls)
+	}
+}
+
+// A login that nothing revokes keeps the sandbox, until it is forced.
+func TestLogoutFails(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := errors.Join(l.Manager.Create(ctx, "dev"), l.Manager.Start(ctx, "dev")); err != nil {
+		t.Fatal(err)
+	}
+	l.fail = "logout"
+	if err := l.Destroy(ctx, "dev", false); err == nil || len(l.vms) != 1 || len(l.proxies) != 1 {
+		t.Errorf("%v, %v, %v", err, l.vms, l.proxies)
+	}
+	if err := l.Destroy(ctx, "dev", true); err != nil || len(l.vms)+len(l.proxies) != 0 || len(l.warned) != 1 || !strings.Contains(l.warned[0], "claude.ai") {
+		t.Errorf("%v, %v, %q", err, l.vms, l.warned)
+	}
+	l.fail, l.calls = "", nil
+	l.config(t, "dev", 2)
+	if err := errors.Join(l.Manager.Create(ctx, "dev"), l.Destroy(ctx, "dev", false)); err != nil || !slices.Contains(l.calls, "logout") {
+		t.Errorf("%v, %v", err, l.calls)
+	}
+}
+
+// The agents start last, only in a VM that passed its self-test, and not once a forbidden value closed it.
+func TestAgentsStart(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	l.Agents = func(_ context.Context, vm string, c *config.Sandbox) error {
+		if c.Name != "dev" || l.vms[vm] != runtime.Running || !slices.Contains(l.calls, "proxy test") {
+			t.Errorf("too early: %v", l.calls)
+		}
+		return l.call("agents")
+	}
+	refused := errors.New("not this one")
+	l.Accept = func(*config.Sandbox) error { return refused }
+	if err := l.Manager.Create(ctx, "dev"); !errors.Is(err, refused) || len(l.vms)+len(l.proxies) != 0 {
+		t.Errorf("%v, %v", err, l.vms)
+	}
+	l.Accept = nil
+	l.fail = "agents"
+	if err := l.Manager.Create(ctx, "dev"); err == nil || !strings.Contains(err.Error(), "start dev") || l.running() != 1 {
+		t.Errorf("%v, %v", err, l.vms)
+	}
+	l.fail, l.calls = "", nil
+	if err := l.Manager.Start(ctx, "dev"); err != nil || !slices.Contains(l.calls, "agents") {
+		t.Errorf("%v, %v", err, l.calls)
+	}
+	l.fail, l.calls = "proxy test", nil
+	if err := l.Manager.Start(ctx, "dev"); err == nil || slices.Contains(l.calls, "agents") {
+		t.Errorf("agents in a VM that failed its self-test: %v, %v", err, l.calls)
+	}
+}
+
+func TestLogIsKept(t *testing.T) {
+	l, ctx := newLab(t), t.Context()
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	l.archive = pack(t, "a.jsonl", tar.TypeReg)
+	l.log = filepath.Join(l.root, "none.log")
+	if err := l.Destroy(ctx, "dev", false); err == nil || len(l.vms) != 1 {
+		t.Errorf("deleted, and its log was not collected: %v", err)
+	}
+	write(t, l.log, "a line")
+	if err := l.Destroy(ctx, "dev", false); err != nil {
+		t.Fatal(err)
+	}
+	var found int
+	for _, path := range l.quarantine(t) {
+		if !strings.HasSuffix(path, "none.log.age") {
+			continue
+		}
+		found++
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := age.Decrypt(f, l.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b, err := io.ReadAll(r); err != nil || string(b) != "a line" {
+			t.Errorf("%q, %v", b, err)
+		}
+		_ = f.Close()
+	}
+	if found != 1 {
+		t.Errorf("%d logs: %q", found, l.quarantine(t))
+	}
+
+	// With force too, whatever the VM does.
+	l.log = ""
+	if err := l.Manager.Create(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	l.log, l.fail = filepath.Join(l.root, "none.log"), "run"
+	if err := l.Destroy(ctx, "dev", true); err != nil || len(l.vms) != 0 {
+		t.Fatal(err)
+	}
+	logs := slices.DeleteFunc(l.quarantine(t), func(p string) bool { return !strings.HasSuffix(p, "none.log.age") })
+	if len(logs) != 2 {
+		t.Errorf("%d logs, want 2: %q", len(logs), logs)
 	}
 }
 

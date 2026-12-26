@@ -1,0 +1,9 @@
+{
+  "disableClaudeAiConnectors": true,
+  "crossSessionInbound": "refuse",
+  "isolatePeerMachines": true,
+  "syncClaudeAiSkills": false,
+  "syncClaudeAiPlugins": false,
+  "permissions": { "deny": ["SendMessage", "ListAgents"] },
+  "env": { "DISABLE_UPDATES": "1" }
+}

@@ -59,9 +59,9 @@ An AI coding agent is root in a VM. It reads web pages, issues and repos, so **I
 
 | # | Threat | Control | State |
 |---|---|---|---|
-| C8 | An identity copied out and used elsewhere, or after `destroy` | None enters the VM: the proxy adds it. Revoked at `destroy` | Claude login, remote control's secrets and the logout seen in F2; M3, M4 |
+| C8 | An identity copied out and used elsewhere, or after `destroy` | None enters the VM: the proxy adds it. Neither does the code of Claude's sign-in, whose link is made outside. Revoked at `destroy` | Claude login, remote control's secrets and the logout seen in F2; M3, M4 |
 | C9 | The proxy sending a credential to another host, or serving another sandbox | The destination is fixed when the connection opens; the TLS name, each request's host and the server's certificate must match; one port and one password per sandbox | One port each seen in F1; M3 |
-| C10 | An attacker's account reached with a login they hand to the agent | Every login sent from inside is removed on the identities' hosts and the agents' providers. On hosts of `network.write`, only `git`'s fetch passes. Elsewhere, reads only | M3, M4 |
+| C10 | An attacker's account reached with a login they hand to the agent | Every login sent from inside is removed on the identities' hosts and the agents' providers. The sign-in to Claude passes with the code that I just gave, and no other. On hosts of `network.write`, only `git`'s fetch passes. Elsewhere, reads only | M3, M4 |
 | C11 | My accounts, or an organization's data, used through the Claude login | The proxy adds it only to Claude Code's own calls and remote control's, and refuses connectors, cloud sessions and my other sessions. No repo or data of that organization enters a sandbox | Seen in F2; M4 |
 | C12 | An agent taken over in one sandbox instructing another, or a session of mine | Every sandbox and my own sessions refuse messages from other sessions; the tools are denied, and the proxy refuses the calls | The proxy's refusal seen in F2, the one on the receiving side not shown; M4, M6 |
 | C13 | A credential left behind by a `destroy` that failed | A manifest written before each resource is made; `destroy` runs again from it | M2, M4 |
